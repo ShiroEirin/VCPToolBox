@@ -1,3 +1,4 @@
+const { projectContextEmbeddingInput } = require('./contextEmbeddingInput');
 // modules/messageProcessor.js
 const fsSync = require('fs');
 const fs = fsSync.promises;
@@ -189,6 +190,23 @@ function stripSystemNotificationBlocks(text) {
     return text.replace(/\[系统通知[:：]?\][\s\S]*?\[系统通知结束\]/g, '').trim();
 }
 
+const VCP_META_THINKING_V3_LINE_REGEX = /^\$\$(?:势陷\[∂[^\r\n]+ (?:∧|⋈|⊗_H) ∇[^\r\n]+\]_φ(?:\s*(?:↦|⊢|⇝)\s*思奇\s*σ_∞\([^\r\n]+ ⊖ φ(?:\s*\|\s*ℳ)?\))?|思奇\s*σ_∞\([^\r\n]+ ⊖ φ(?:\s*\|\s*ℳ)?\))(?:\s*∥\s*⊘\((?:r_⊥(?:\s*≫\s*0)?(?:\s*⊕\s*∂_2)?|∂_2)\))?\s*→_\{(?:τ,x|τ↺|τ↗|τ⇄)\}\s*\?(?:\^\{-1\})?\$\$$/;
+
+/**
+ * 识别元思考 V3 独立裸奔注入消息：
+ * 1) 优先检查非枚举标记 __vcpMetaThinkingV3__；
+ * 2) 兜底按纯公式形态匹配，避免中间预处理器浅拷贝/JSON深拷贝导致标记丢失。
+ */
+function isMetaThinkingV3Message(message) {
+    if (!message) return false;
+    if (message.__vcpMetaThinkingV3__) return true;
+    if (message.role !== 'user') return false;
+    const raw = extractTextFromMessageContent(message.content);
+    if (!raw || !raw.includes('$$')) return false;
+    const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    return lines.length > 0 && lines.every(line => VCP_META_THINKING_V3_LINE_REGEX.test(line));
+}
+
 function findLastRealUserMessage(messages, options = {}) {
     if (!Array.isArray(messages)) {
         return { index: -1, rawContent: '', sanitizedContent: '' };
@@ -200,9 +218,15 @@ function findLastRealUserMessage(messages, options = {}) {
     const skipSystemInvitation = options.skipSystemInvitation !== false;
     const skipToolPayload = options.skipToolPayload !== false;
 
+    let fallbackFormulaCandidate = null;
+
     for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
-        if (!message || message.role !== 'user') continue;
+        // 若已在最新轮捕获到无标记纯公式用户发言，遇 assistant 即达轮次边界，不得越轮回退到旧轮用户发言
+        if (fallbackFormulaCandidate && message && message.role === 'assistant') {
+            return fallbackFormulaCandidate;
+        }
+        if (!message || message.role !== 'user' || message.__vcpMetaThinkingV3__) continue;
 
         const rawContent = extractTextFromMessageContent(message.content);
         if (!rawContent || !rawContent.trim()) continue;
@@ -231,15 +255,27 @@ function findLastRealUserMessage(messages, options = {}) {
             continue;
         }
 
-        return {
+        const candidate = {
             index,
             message,
             rawContent,
             sanitizedContent: sanitizedContent.trim()
         };
+
+        // 无显式 __vcpMetaThinkingV3__ 标记但匹配纯公式形态：
+        // 若前方存在其它真实 user 消息，则视为经浅/深拷贝丢失标记的 V3 注入块而跳过；
+        // 若全会话仅此一条 user 消息（用户自己直接复制发送纯公式），则回退保留为用户真实发言。
+        if (isMetaThinkingV3Message(message)) {
+            if (!fallbackFormulaCandidate) {
+                fallbackFormulaCandidate = candidate;
+            }
+            continue;
+        }
+
+        return candidate;
     }
 
-    return { index: -1, rawContent: '', sanitizedContent: '' };
+    return fallbackFormulaCandidate || { index: -1, rawContent: '', sanitizedContent: '' };
 }
 
 function throwIfContextAborted(context) {
@@ -421,23 +457,60 @@ function resolveStaticFoldFull(foldObj) {
         .join('\n\n---\n\n');
 }
 
+function appendDynamicFoldHiddenHint(content, hiddenBlocksCount) {
+    if (hiddenBlocksCount > 0 && content) {
+        return `${content}\n\n*(提示：当前上下文中还隐藏收纳了另外 ${hiddenBlocksCount} 个工具模块分组，您可以通过明确提问或强调相关语境来获得展开。)*`;
+    }
+    return content;
+}
+
+function buildDynamicFoldFallback(foldObj, normalizedBlocks) {
+    const nonEmptyBlocks = normalizedBlocks.filter(block => Boolean(block.content));
+    if (nonEmptyBlocks.length === 0) {
+        return { content: '', hiddenCount: 0 };
+    }
+
+    const minThreshold = nonEmptyBlocks.reduce((min, block) => Math.min(min, block.threshold), Infinity);
+    if (foldObj.dynamic_fold_strategy === 'toolbox_block_similarity') {
+        // 块级策略兜底：按原顺序保留全部最低阈值/常驻块（threshold <= max(0, minThreshold)），
+        // 避免同阈值区块被倒序覆盖或漏掉文件开头的 0.0 常驻说明。
+        const fallbackCutoff = Math.max(0, minThreshold);
+        const fallbackBlocks = nonEmptyBlocks.filter(block => block.threshold <= fallbackCutoff);
+        return {
+            content: fallbackBlocks.map(block => block.content).join('\n\n---\n\n'),
+            hiddenCount: nonEmptyBlocks.length - fallbackBlocks.length
+        };
+    }
+
+    // 分级单块策略兜底：按阈值升序且同阈值保持原序，优先取首个最低阈值块。
+    const sortedAsc = [...nonEmptyBlocks].sort((a, b) => {
+        if (a.threshold !== b.threshold) return a.threshold - b.threshold;
+        return a._originalIndex - b._originalIndex;
+    });
+    return {
+        content: sortedAsc[0]?.content || '',
+        hiddenCount: 0
+    };
+}
+
 // 🌟 新增：动态折叠协议处理器
 async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
     if (!foldObj || !foldObj.vcp_dynamic_fold || !Array.isArray(foldObj.fold_blocks) || foldObj.fold_blocks.length === 0) {
         return `[无效的动态折叠数据结构: ${placeholderKey}]`;
     }
 
-    const blocks = foldObj.fold_blocks
-        .filter(block => block && typeof block.content === 'string');
-    const blocksByThreshold = [...blocks].sort((a, b) => (b.threshold || 0) - (a.threshold || 0));
-    const fallbackBlock = [...blocksByThreshold].reverse().find(block => block.content)
-        || { threshold: 0.0, content: '' };
+    const blocks = getNormalizedFoldBlocks(foldObj);
+    const blocksByThreshold = [...blocks].sort((a, b) => {
+        if (b.threshold !== a.threshold) return b.threshold - a.threshold;
+        return a._originalIndex - b._originalIndex;
+    });
+    const fallback = buildDynamicFoldFallback(foldObj, blocks);
 
     try {
-        const ragPlugin = context.pluginManager.messagePreprocessors?.get('RAGDiaryPlugin');
+        const ragPlugin = context?.pluginManager?.messagePreprocessors?.get('RAGDiaryPlugin');
         if (!ragPlugin || typeof ragPlugin.getSingleEmbeddingCached !== 'function') {
-            if (context.DEBUG_MODE) console.log(`[DynamicFold] RAGDiaryPlugin 不可用，返回基础内容 (${placeholderKey})`);
-            return fallbackBlock.content;
+            if (context?.DEBUG_MODE) console.log(`[DynamicFold] RAGDiaryPlugin 不可用，返回基础内容 (${placeholderKey})`);
+            return appendDynamicFoldHiddenHint(fallback.content, fallback.hiddenCount);
         }
 
         const contextMessages = context.messages || [];
@@ -458,7 +531,7 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
 
         if (!userContent) {
             if (context.DEBUG_MODE) console.log(`[DynamicFold] 未找到 User 文本消息，返回基础内容 (${placeholderKey})`);
-            return fallbackBlock.content;
+            return appendDynamicFoldHiddenHint(fallback.content, fallback.hiddenCount);
         }
 
         if (typeof ragPlugin.sanitizeForEmbedding === 'function') {
@@ -499,8 +572,9 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
         // DynamicFold 专用向量获取：精确缓存 → 高阈值 fuzzy 缓存 → Embedding API。
         // 这里常在 RAGDiaryPlugin 主链路之后运行，AI 文本可能只有极小差异；
         // 先 fuzzy 复用可避免动态折叠再次向量化同一段 AI 输出。
-        const getDynamicFoldEmbedding = async (text, label = 'unknown') => {
-            if (!text || typeof text !== 'string' || !text.trim()) return null;
+        const getDynamicFoldEmbedding = async (sanitized, contextRole) => {
+            const text = projectContextEmbeddingInput(sanitized, contextRole);
+            if (!text) return null;
 
             if (typeof ragPlugin._getEmbeddingFromCacheOnly === 'function') {
                 const exact = ragPlugin._getEmbeddingFromCacheOnly(text);
@@ -513,7 +587,7 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
                 if (fuzzy && fuzzy.vector) {
                     if (context.DEBUG_MODE) {
                         console.log(
-                            `[DynamicFold] Fuzzy embedding cache hit (${label}): ` +
+                            `[DynamicFold] Fuzzy embedding cache hit (${contextRole}): ` +
                             `sim=${fuzzy.similarity.toFixed(4)}, len=${text.length}/${fuzzy.length}`
                         );
                     }
@@ -526,14 +600,14 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
         };
 
         const [uVec, aVec] = await Promise.all([
-            userContent ? getDynamicFoldEmbedding(userContent, 'user_context') : Promise.resolve(null),
-            aiContent ? getDynamicFoldEmbedding(aiContent, 'assistant_context') : Promise.resolve(null)
+            getDynamicFoldEmbedding(userContent, 'user'),
+            getDynamicFoldEmbedding(aiContent, 'assistant')
         ]);
 
         const userVector = ragPlugin._getWeightedAverageVector([uVec, aVec], mainWeights);
         if (!userVector) {
             if (context.DEBUG_MODE) console.log(`[DynamicFold] 获取用户上下文向量失败，返回基础内容 (${placeholderKey})`);
-            return fallbackBlock.content;
+            return appendDynamicFoldHiddenHint(fallback.content, fallback.hiddenCount);
         }
 
         const vectorCache = new Map();
@@ -600,7 +674,7 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
                     return block.content;
                 }
             }
-            return fallbackBlock.content;
+            return fallback.content;
         }
 
         const getThreshold = (block) => Number.isFinite(Number(block.threshold)) ? Number(block.threshold) : 0;
@@ -716,21 +790,18 @@ async function resolveDynamicFoldProtocol(foldObj, context, placeholderKey) {
 
         let combinedContent = keptContents.filter(Boolean).join('\n\n---\n\n');
         if (!combinedContent) {
-            combinedContent = fallbackBlock.content;
+            combinedContent = fallback.content;
+            hiddenBlocksCount = fallback.hiddenCount;
         }
 
-        if (hiddenBlocksCount > 0) {
-            combinedContent += `\n\n*(提示：当前上下文中还隐藏收纳了另外 ${hiddenBlocksCount} 个工具模块分组，您可以通过明确提问或强调相关语境来获得展开。)*`;
-        }
-
-        return combinedContent;
+        return appendDynamicFoldHiddenHint(combinedContent, hiddenBlocksCount);
     } catch (e) {
         if (e?.name === 'AbortError' || context?.signal?.aborted) {
             throwIfContextAborted(context);
             throw e;
         }
         console.error(`[DynamicFold] 处理动态折叠时发生异常 (${placeholderKey}):`, e.message);
-        return fallbackBlock.content;
+        return appendDynamicFoldHiddenHint(fallback.content, fallback.hiddenCount);
     }
 }
 
@@ -778,6 +849,13 @@ function applyDetectorsToMessages(messages, context = {}) {
 
     return messages.map((message) => {
         const newMessage = JSON.parse(JSON.stringify(message));
+        if (message && message.__vcpMetaThinkingV3__) {
+            Object.defineProperty(newMessage, '__vcpMetaThinkingV3__', {
+                value: true,
+                enumerable: false,
+                configurable: true
+            });
+        }
 
         if (typeof newMessage.content === 'string') {
             newMessage.content = applyDetectorRules(newMessage.content, newMessage.role, context);
@@ -1227,6 +1305,10 @@ module.exports = {
     extractTextFromMessageContent,
     isSystemNotificationText,
     isBetaSystemUserText,
+    isMetaThinkingV3Message,
     stripSystemNotificationBlocks,
-    findLastRealUserMessage
+    findLastRealUserMessage,
+    resolveDynamicFoldProtocol,
+    resolveStaticFoldLite,
+    resolveStaticFoldFull
 };

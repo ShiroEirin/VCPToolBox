@@ -1,6 +1,7 @@
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
+const { fileURLToPath } = require('node:url');
 const glob = require('glob');
 const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
@@ -13,6 +14,7 @@ require('dotenv').config({ path: path.join(__dirname, 'config.env') });
 
 // Configuration
 const CANVAS_DIRECTORY = process.env.CANVAS_DIRECTORY || path.join(__dirname, '..', '..', 'AppData', 'Canvas');
+const HYPERSTACK_CACHE_DIR = path.resolve(__dirname, '..', '..', '.file_cache');
 const ALLOWED_DIRECTORIES = (process.env.ALLOWED_DIRECTORIES || '')
   .split(',')
   .map(dir => dir.trim())
@@ -79,6 +81,12 @@ function getSourcePathParameter(parameters) {
 
 function getDestinationPathParameter(parameters) {
   return getParameterValue(parameters, 'destination', 'destinationPath');
+}
+
+function isHyperstackCachedFile(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return false;
+  const rel = path.relative(HYPERSTACK_CACHE_DIR, path.resolve(targetPath));
+  return rel !== '' && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`);
 }
 
 function isPathAllowed(targetPath, operationType = 'generic') {
@@ -288,17 +296,28 @@ function applyDiffLogic(originalContent, diffContent) {
   return modifiedContent;
 }
 
+function unwrapLocalFileUrl(inputPath) {
+  if (!inputPath || typeof inputPath !== 'string') {
+    return inputPath;
+  }
+  const trimmed = inputPath.trim();
+  if (!/^file:\/\//i.test(trimmed)) {
+    return inputPath;
+  }
+  const url = new URL(trimmed);
+  if (url.hostname || url.search || url.hash) {
+    throw new Error('FileOperator expects a local file URL without host, query, or fragment');
+  }
+  return fileURLToPath(url);
+}
+
 function resolveAndNormalizePath(inputPath) {
   if (!inputPath || typeof inputPath !== 'string') {
     return inputPath; // Return as-is if invalid input
   }
 
-  const originalPath = inputPath.trim();
-
-  // 1. Sanitize each component of the path to remove leading/trailing spaces.
-  const parts = originalPath.split(/[/\\]+/);
-  const trimmedParts = parts.map(part => part.trim());
-  const sanitizedPath = path.join(...trimmedParts);
+  const unwrappedPath = unwrapLocalFileUrl(inputPath);
+  const originalPath = unwrappedPath.trim();
 
   // 1. Handle absolute paths (e.g., C:\foo on Windows, /foo on Linux)
   if (path.isAbsolute(originalPath)) {
@@ -319,27 +338,21 @@ function resolveAndNormalizePath(inputPath) {
     return path.resolve(__dirname, relativePath);
   }
 
-  // 2. Handle absolute paths. Check originalPath as sanitizing might alter it.
-  if (path.isAbsolute(originalPath)) {
-    // On Windows, path.join(['', 'foo']) becomes '\\foo'.
-    // path.resolve correctly handles this, ensuring a drive letter.
-    return path.resolve(sanitizedPath);
-  }
-
-  // 3. Handle all relative paths.
+  // 4. Sanitize each component of relative paths and resolve.
+  const parts = originalPath.split(/[/\\]+/);
+  const trimmedParts = parts.map(part => part.trim());
+  const sanitizedPath = path.join(...trimmedParts);
   const normalized = path.normalize(sanitizedPath);
 
-  // Check if the path starts with './' or '../' in an OS-agnostic way.
-  const startsWithDot = normalized.startsWith(`.${path.sep}`);
-  const startsWithDotDot = normalized.startsWith(`..${path.sep}`);
+  const startsWithDot = normalized === '.' || normalized.startsWith(`.${path.sep}`);
+  const startsWithDotDot = normalized === '..' || normalized.startsWith(`..${path.sep}`);
 
   if (!startsWithDot && !startsWithDotDot) {
     // Treat plain relative paths like "foo/bar" as BASE_PATH relative.
     return path.resolve(BASE_PATH, normalized);
-  } else {
-    // Path is like './foo' or '../foo', so it's explicitly relative to this script's directory.
-    return path.resolve(__dirname, normalized);
   }
+  // Path is like './foo' or '../foo', so it's explicitly relative to this script's directory.
+  return path.resolve(__dirname, normalized);
 }
 
 function parseLineSelection(lines) {
@@ -972,7 +985,8 @@ async function copyFile(sourcePath, destinationPath) {
     destinationPath = resolveAndNormalizePath(destinationPath);
     debugLog('Copying file', { sourcePath, destinationPath });
 
-    if (!isPathAllowed(sourcePath, 'CopyFile') || !isPathAllowed(destinationPath, 'CopyFile')) {
+    const sourceAllowed = isPathAllowed(sourcePath, 'CopyFile') || isHyperstackCachedFile(sourcePath);
+    if (!sourceAllowed || !isPathAllowed(destinationPath, 'CopyFile')) {
       throw new Error('Access denied: One or both paths are not in allowed directories');
     }
 
@@ -1019,13 +1033,32 @@ async function moveFile(sourcePath, destinationPath) {
     destinationPath = resolveAndNormalizePath(destinationPath);
     debugLog('Moving file', { sourcePath, destinationPath });
 
-    if (!isPathAllowed(sourcePath, 'MoveFile') || !isPathAllowed(destinationPath, 'MoveFile')) {
+    const sourceAllowed = isPathAllowed(sourcePath, 'MoveFile') || isHyperstackCachedFile(sourcePath);
+    if (!sourceAllowed || !isPathAllowed(destinationPath, 'MoveFile')) {
       throw new Error('Access denied: One or both paths are not in allowed directories');
     }
 
     const { newPath, renamed } = getUniqueFilePath(destinationPath);
 
-    await fs.rename(sourcePath, newPath);
+    try {
+      await fs.rename(sourcePath, newPath);
+    } catch (renameError) {
+      if (renameError && renameError.code === 'EXDEV') {
+        await fs.copyFile(sourcePath, newPath);
+        try {
+          await fs.unlink(sourcePath);
+        } catch (unlinkError) {
+          try {
+            await fs.unlink(newPath);
+          } catch {
+            // ignore rollback cleanup error
+          }
+          throw unlinkError;
+        }
+      } else {
+        throw renameError;
+      }
+    }
     const stats = await fs.stat(newPath);
 
     const message = renamed
@@ -1937,11 +1970,18 @@ function convertToVCPFormat(response) {
       }
     }
 
+    // 避免 data.content（如多模态图片 Base64）在 result.content 与 result.details.content 中双份重复造成 200% 载荷膨胀
+    let sanitizedDetails = data;
+    if (data && typeof data === 'object' && !Array.isArray(data) && Object.prototype.hasOwnProperty.call(data, 'content')) {
+      sanitizedDetails = { ...data };
+      delete sanitizedDetails.content;
+    }
+
     return {
       status: 'success',
       result: {
         content: contentArray,
-        details: data
+        details: sanitizedDetails
       },
     };
   } else {

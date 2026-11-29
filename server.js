@@ -138,7 +138,7 @@ const TEMP_BLOCK_DURATION = 30 * 60 * 1000; // 封禁30分钟（错误凭据触�
 const NO_CREDENTIAL_BLOCK_DURATION = 15 * 60 * 1000; // 封禁15分钟（无凭据DDoS触发）
 
 const ChatCompletionHandler = require('./modules/chatCompletionHandler.js');
-const ToolCallParser = require('./modules/vcpLoop/toolCallParser.js');
+const { normalizeHumanToolRequest } = require('./modules/humanToolRequest.js');
 
 const activeRequests = new Map(); // 新增：用于存储活动中的请求，以便中止
 
@@ -249,7 +249,7 @@ function destroyIdleSockets() {
     console.log(`[Server] Destroyed ${destroyedCount} idle socket(s).`);
 }
 
-async function closeHttpServerGracefully() {
+async function closeHttpServerGracefully(maxWaitMs = 5000) {
     if (!server || typeof server.close !== 'function') {
         return;
     }
@@ -259,6 +259,19 @@ async function closeHttpServerGracefully() {
     destroyIdleSockets();
 
     await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            console.warn(`[Server] server.close() still waiting on ${activeHttpRequests.size} active HTTP socket(s) after ${maxWaitMs}ms; proceeding to request drain/abort phase.`);
+            finish();
+        }, maxWaitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
         try {
             server.close((error) => {
                 if (error) {
@@ -266,11 +279,11 @@ async function closeHttpServerGracefully() {
                 } else {
                     console.log('[Server] HTTP server stopped accepting new connections.');
                 }
-                resolve();
+                finish();
             });
         } catch (error) {
             console.error('[Server] Failed to invoke server.close():', error);
-            resolve();
+            finish();
         }
     });
 }
@@ -350,15 +363,63 @@ async function abortAllActiveRequests(reason = '服务器正在关闭') {
     }
 }
 
-// 新增：定时清理 activeRequests 防止内存泄漏
+// 活跃请求（流式与非流式多轮工具循环共用）超时配置：
+// ActiveRequestIdleTimeoutMs：无推进空闲超时（默认 30 分钟；上游流输出或工具循环推进时自动续期）
+// ActiveRequestMaxLifetimeMs：单请求跨所有循环轮次的总寿命硬上限（默认 120 分钟；防止异常循环无限驻留）
+const ACTIVE_REQUEST_IDLE_TIMEOUT_MS = Math.max(
+    60 * 1000,
+    parseInt(process.env.ActiveRequestIdleTimeoutMs, 10) || 30 * 60 * 1000
+);
+const ACTIVE_REQUEST_MAX_LIFETIME_MS = Math.max(
+    ACTIVE_REQUEST_IDLE_TIMEOUT_MS,
+    parseInt(process.env.ActiveRequestMaxLifetimeMs, 10) || 120 * 60 * 1000
+);
+
+// 定时清理 activeRequests 防止内存泄漏，同时兼顾长耗时多轮工具活跃续期与总寿命硬上限
 setInterval(() => {
     const now = Date.now();
     for (const [id, context] of activeRequests.entries()) {
-        // 30分钟超时
-        if (now - (context.timestamp || 0) > 30 * 60 * 1000) {
-            console.log(`[Request Cleanup] Aborting and removing timed-out request: ${id}`);
-            if (context.abortController) {
+        const createdAt = context.timestamp || now;
+        const lastActivityAt = context.lastActivityAt || createdAt;
+        const totalElapsedMs = now - createdAt;
+        const idleElapsedMs = now - lastActivityAt;
+        const isMaxLifetimeExceeded = totalElapsedMs > ACTIVE_REQUEST_MAX_LIFETIME_MS;
+        const isIdleTimedOut = idleElapsedMs > ACTIVE_REQUEST_IDLE_TIMEOUT_MS;
+
+        if (isMaxLifetimeExceeded || isIdleTimedOut) {
+            const reason = isMaxLifetimeExceeded
+                ? `request_max_lifetime_timeout (${Math.round(totalElapsedMs / 60000)}min > ${Math.round(ACTIVE_REQUEST_MAX_LIFETIME_MS / 60000)}min)`
+                : `request_idle_timeout (idle ${Math.round(idleElapsedMs / 60000)}min > ${Math.round(ACTIVE_REQUEST_IDLE_TIMEOUT_MS / 60000)}min)`;
+            console.log(`[Request Cleanup] Aborting and removing timed-out request: ${id} [${reason}]`);
+            context.aborted = true;
+            context.abortReason = reason;
+            if (context.abortController && !context.abortController.signal.aborted) {
                 context.abortController.abort();
+            }
+            if (context.res && !context.res.writableEnded && !context.res.destroyed) {
+                try {
+                    if (context.res.headersSent && String(context.res.getHeader('Content-Type') || '').includes('text/event-stream')) {
+                        const timeoutNotice = isMaxLifetimeExceeded
+                            ? `\n\n> [!WARNING]\n> **请求总时长已达硬上限 (${Math.round(ACTIVE_REQUEST_MAX_LIFETIME_MS / 60000)} 分钟)，流已安全中止**。\n`
+                            : `\n\n> [!WARNING]\n> **请求连续空闲超过 ${Math.round(ACTIVE_REQUEST_IDLE_TIMEOUT_MS / 60000)} 分钟无推进，流已安全中止**。\n`;
+                        context.res.write(`data: ${JSON.stringify({
+                            id: `chatcmpl-VCP-request-timeout-${now}`,
+                            object: 'chat.completion.chunk',
+                            created: Math.floor(now / 1000),
+                            model: context.req?.body?.model || 'unknown',
+                            choices: [{ index: 0, delta: { content: timeoutNotice }, finish_reason: 'stop' }]
+                        })}\n\n`);
+                        context.res.write('data: [DONE]\n\n');
+                        context.res.end();
+                    } else if (!context.res.headersSent) {
+                        context.res.status(504).json({
+                            error: 'Gateway Timeout',
+                            message: `Request timed out: ${reason}`
+                        });
+                    }
+                } catch {
+                    try { context.res.destroy(); } catch { /* ignore */ }
+                }
             }
             activeRequests.delete(id);
         }
@@ -855,6 +916,14 @@ app.use('/AdminPanel', (req, res) => {
 // Image server logic is now handled by the ImageServer plugin.
 
 
+// The scoped read credential terminates at this route; leave the global API guard unchanged.
+require('./routes/memorySearch').mountMemorySearch(app, {
+    grants: process.env.MEMORY_READ_GRANTS,
+    ranking: process.env.MEMORY_SEARCH_RANKING,
+    serverKey,
+    getBridge: () => pluginManager.messagePreprocessors.get('RAGDiaryPlugin')?.getContextBridge()
+});
+
 // General API authentication (Bearer token) - This was the original one, now adminAuth handles its paths
 app.use((req, res, next) => {
     // Skip bearer token check for admin panel API and static files, as they use basic auth or no auth
@@ -1269,28 +1338,14 @@ app.post('/v1/chatvcp/completions', async (req, res) => {
 const protocolBridge = require('./routes/protocolBridge');
 app.use(protocolBridge);
 
-// 新增：人类直接调用工具的端点
+// 人类或外部 harness 直接调用工具：兼容原有文本块及 JSON 函数调用。
 app.post('/v1/human/tool', async (req, res) => {
     try {
-        const requestBody = req.body;
-        if (typeof requestBody !== 'string' || !requestBody.trim()) {
-            return res.status(400).json({ error: 'Request body must be a non-empty plain text.' });
+        const { name: requestedToolName, args: parsedToolArgs, error } =
+            normalizeHumanToolRequest(req.body, req.is('application/json'));
+        if (error) {
+            return res.status(400).json({ error });
         }
-
-        const extractedToolBlock = ToolCallParser.extractNextToolBlock(requestBody);
-
-        if (!extractedToolBlock) {
-            return res.status(400).json({ error: 'Malformed request: Missing TOOL_REQUEST markers.' });
-        }
-
-        const parsedToolCall = ToolCallParser.parseBlock(extractedToolBlock.blockContent);
-
-        if (!parsedToolCall || !parsedToolCall.name) {
-            return res.status(400).json({ error: 'Malformed request: tool_name not found within the request block.' });
-        }
-
-        const requestedToolName = parsedToolCall.name;
-        const parsedToolArgs = parsedToolCall.args || {};
 
         if (DEBUG_MODE) {
             console.log(`[Human Tool Exec] Received tool call for: ${requestedToolName}`, parsedToolArgs);
@@ -1645,6 +1700,19 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
                 console.log(`[Server][ShutdownTrace] Phase 4/10 - abort skipped, no remaining active requests`);
             }
 
+            if (activeHttpRequests.size > 0) {
+                console.warn(`[Server] Destroying ${activeHttpRequests.size} remaining active HTTP socket(s) after drain phase.`);
+                for (const socket of activeHttpRequests) {
+                    try {
+                        if (!socket.destroyed) socket.destroy();
+                    } catch (err) {
+                        console.error('[Server] Failed to destroy remaining socket:', err.message);
+                    }
+                }
+                activeHttpRequests.clear();
+            }
+            destroyIdleSockets();
+
             serverLifecycleState = SERVER_LIFECYCLE.SHUTTING_DOWN;
             console.log(`[Server][ShutdownTrace] Phase 5/10 - lifecycle switched to SHUTTING_DOWN`);
 
@@ -1667,7 +1735,19 @@ async function gracefulShutdown(exitCode = 0, reason = 'signal') {
 
             if (pluginManager) {
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager.shutdownAllPlugins start`);
-                await pluginManager.shutdownAllPlugins();
+                let pluginShutdownTimer = null;
+                await Promise.race([
+                    pluginManager.shutdownAllPlugins(),
+                    new Promise((resolve) => {
+                        pluginShutdownTimer = setTimeout(() => {
+                            console.warn('[Server] pluginManager.shutdownAllPlugins timed out after 10000ms; continuing to Phase 9.');
+                            resolve();
+                        }, 10000);
+                        if (typeof pluginShutdownTimer.unref === 'function') pluginShutdownTimer.unref();
+                    })
+                ]).finally(() => {
+                    if (pluginShutdownTimer) clearTimeout(pluginShutdownTimer);
+                });
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager.shutdownAllPlugins done`);
             } else {
                 console.log(`[Server][ShutdownTrace] Phase 8/10 - pluginManager shutdown skipped`);
