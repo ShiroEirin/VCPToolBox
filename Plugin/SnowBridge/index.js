@@ -1,3 +1,5 @@
+const fs = require('fs').promises;
+const path = require('path');
 const BRIDGE_VERSION = '2.1.0';
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 60;
 const CANCELLED_INVOCATION_TTL_MS = 5 * 60 * 1000;
@@ -36,6 +38,10 @@ const BRIDGE_COMPACT_COLLECTION_KEYS = [
 	'data',
 	'list',
 ];
+const {
+	normalizeBridgeExecuteEnvelope,
+} = require('./bridgeCompat');
+const TOOL_CONFIGS_DIR = path.join(__dirname, '..', '..', 'ToolConfigs');
 
 function splitCsv(value) {
 	return String(value || '')
@@ -90,6 +96,15 @@ function buildBridgeToolId(originName) {
 
 function buildBridgeToolName(pluginName, commandName) {
 	return `vcp-${slugifySegment(pluginName)}-${slugifySegment(commandName)}`;
+}
+
+function buildReadonlyCommandIdentitySidecar(identity = {}) {
+	return Object.freeze({
+		commandName: String(identity.commandName || '').trim() || null,
+		commandIdentifier:
+			String(identity.commandIdentifier || '').trim() || null,
+		exactToolName: String(identity.exactToolName || '').trim() || null,
+	});
 }
 
 function uniqueStrings(values) {
@@ -211,6 +226,35 @@ function normalizeFilterSet(rawValue) {
 	return new Set(
 		normalizeFilterValues(rawValue).map(value => value.toLowerCase()),
 	);
+}
+
+function normalizeProfileName(value) {
+	const profileName = String(value || '').trim();
+	if (!profileName) {
+		return '';
+	}
+
+	if (!/^[A-Za-z0-9_-]+$/.test(profileName)) {
+		throw buildError(
+			'bridge_tool_profile_invalid',
+			`SnowBridge tool profile "${profileName}" is invalid.`,
+		);
+	}
+
+	return profileName;
+}
+
+function intersectNormalizedValues(left, right) {
+	if (!Array.isArray(left) || left.length === 0) {
+		return Array.isArray(right) ? [...right] : [];
+	}
+
+	if (!Array.isArray(right) || right.length === 0) {
+		return [...left];
+	}
+
+	const rightLookup = new Set(right.map(value => value.toLowerCase()));
+	return left.filter(value => rightLookup.has(String(value || '').toLowerCase()));
 }
 
 function normalizeBridgeText(description) {
@@ -854,11 +898,20 @@ class SnowBridge {
 
 			this.sendToServer(context.serverId, {
 				type: 'vcp_tool_result',
-				data: buildToolResultPayload(context, {
-					taskId,
-					status: 'success',
-					result: info.data,
-				}),
+				data: buildToolResultPayload(
+					context,
+					info.status === 'error'
+						? {
+								taskId,
+								status: 'error',
+								error: info.error,
+						  }
+						: {
+								taskId,
+								status: 'success',
+								result: info.result,
+						  },
+				),
 			});
 			this.cleanupInvocation(invocationId);
 		};
@@ -1273,6 +1326,7 @@ class SnowBridge {
 		if (!rawFilters) {
 			return {
 				include: [],
+				profileName: '',
 				includeExactToolNames: new Set(),
 				excludeExactToolNames: new Set(),
 				excludeBridgeToolIds: new Set(),
@@ -1283,6 +1337,7 @@ class SnowBridge {
 		if (Array.isArray(rawFilters) || typeof rawFilters === 'string') {
 			return {
 				include: normalizeFilterValues(rawFilters),
+				profileName: '',
 				includeExactToolNames: new Set(),
 				excludeExactToolNames: new Set(),
 				excludeBridgeToolIds: new Set(),
@@ -1293,6 +1348,9 @@ class SnowBridge {
 		if (typeof rawFilters === 'object' && rawFilters !== null) {
 			return {
 				include: normalizeFilterValues(rawFilters.include),
+				profileName: normalizeProfileName(
+					rawFilters.profileName || rawFilters.toolProfile || rawFilters.profile,
+				),
 				includeExactToolNames: normalizeFilterSet(
 					rawFilters.includeExactToolNames || rawFilters.exactToolNames,
 				),
@@ -1316,10 +1374,67 @@ class SnowBridge {
 
 		return {
 			include: [],
+			profileName: '',
 			includeExactToolNames: new Set(),
 			excludeExactToolNames: new Set(),
 			excludeBridgeToolIds: new Set(),
 			excludePluginNames: new Set(),
+		};
+	}
+
+	async resolveToolFilters(rawFilters) {
+		const normalizedFilters = this.normalizeToolFilters(rawFilters);
+		if (!normalizedFilters.profileName) {
+			return normalizedFilters;
+		}
+
+		const configPath = path.join(
+			TOOL_CONFIGS_DIR,
+			`${normalizedFilters.profileName}.json`,
+		);
+
+		let profileConfig;
+		try {
+			profileConfig = JSON.parse(await fs.readFile(configPath, 'utf-8'));
+		} catch (error) {
+			if (error?.code === 'ENOENT') {
+				throw buildError(
+					'bridge_tool_profile_missing',
+					`SnowBridge tool profile "${normalizedFilters.profileName}" was not found.`,
+				);
+			}
+
+			throw buildError(
+				'bridge_tool_profile_unreadable',
+				`SnowBridge tool profile "${normalizedFilters.profileName}" could not be loaded.`,
+				{
+					details: {
+						profileName: normalizedFilters.profileName,
+						error: error?.message || String(error),
+					},
+				},
+			);
+		}
+
+		const profileExactToolNames = normalizeFilterValues(
+			profileConfig.selectedExactToolNames,
+		);
+		const profileLegacyInclude = normalizeFilterValues(profileConfig.selectedTools);
+		const mergedIncludeExactToolNames = intersectNormalizedValues(
+			Array.from(normalizedFilters.includeExactToolNames),
+			profileExactToolNames,
+		);
+		const mergedInclude =
+			profileExactToolNames.length > 0
+				? []
+				: intersectNormalizedValues(normalizedFilters.include, profileLegacyInclude);
+
+		return {
+			...normalizedFilters,
+			include: mergedInclude,
+			includeExactToolNames: new Set(
+				mergedIncludeExactToolNames.map(value => value.toLowerCase()),
+			),
 		};
 	}
 
@@ -1396,9 +1511,160 @@ class SnowBridge {
 		};
 	}
 
-	buildExportablePlugin(plugin, pluginName) {
+	buildReadonlyApprovalSidecar(pluginManager, pluginName, toolArgs = {}, options = {}) {
+		if (
+			!pluginManager ||
+			typeof pluginManager.getToolApprovalMetadata !== 'function'
+		) {
+			return Object.freeze({
+				requiresApproval: false,
+				approvalTimeoutMs: null,
+			});
+		}
+
+		const metadata = pluginManager.getToolApprovalMetadata(
+			pluginName,
+			toolArgs,
+			options,
+		);
+		const approvalTimeoutMs = Number.isFinite(metadata?.approvalTimeoutMs)
+			? metadata.approvalTimeoutMs
+			: null;
+
+		return Object.freeze({
+			requiresApproval: metadata?.requiresApproval === true,
+			approvalTimeoutMs,
+		});
+	}
+
+	buildFlatApprovalMetadata(approvalMetadata) {
+		const approvalTimeoutMs = Number.isFinite(approvalMetadata?.approvalTimeoutMs)
+			? approvalMetadata.approvalTimeoutMs
+			: null;
+
+		return Object.freeze({
+			requiresApproval: approvalMetadata?.requiresApproval === true,
+			approvalTimeoutMs,
+		});
+	}
+
+	buildFlatReloadMetadata(reloadMetadata) {
+		if (!reloadMetadata) {
+			return Object.freeze({});
+		}
+
+		return Object.freeze({
+			revision: reloadMetadata.revision,
+			reloadedAt: reloadMetadata.reloadedAt || null,
+		});
+	}
+
+	buildManifestEnvelopeMetadata(pluginManager) {
+		const reloadMetadata =
+			pluginManager &&
+			typeof pluginManager.getManifestReloadMetadata === 'function'
+				? pluginManager.getManifestReloadMetadata()
+				: null;
+		const flatReloadMetadata = this.buildFlatReloadMetadata(reloadMetadata);
+
+		return {
+			...flatReloadMetadata,
+			metadata: flatReloadMetadata,
+			sidecar: Object.freeze({
+				manifest: flatReloadMetadata,
+			}),
+		};
+	}
+
+	buildReadonlyManifestSidecar(pluginManager, pluginName, bridgeCommands) {
+		const reloadMetadata =
+			pluginManager &&
+			typeof pluginManager.getPluginReloadMetadata === 'function'
+				? pluginManager.getPluginReloadMetadata(pluginName)
+				: null;
+		const commandApprovals = Array.isArray(bridgeCommands)
+			? bridgeCommands
+					.map(command => command?.sidecar?.approval)
+					.filter(Boolean)
+			: [];
+		const requiresApproval = commandApprovals.some(
+			approval => approval.requiresApproval === true,
+		);
+		const approvalTimeoutMs =
+			commandApprovals.find(approval =>
+				Number.isFinite(approval.approvalTimeoutMs),
+			)?.approvalTimeoutMs ?? null;
+		const sidecar = {
+			approval: Object.freeze({
+				requiresApproval,
+				approvalTimeoutMs,
+			}),
+		};
+
+		if (reloadMetadata) {
+			sidecar.manifest = Object.freeze({
+				revision: reloadMetadata.revision,
+				reloadedAt: reloadMetadata.reloadedAt,
+			});
+		}
+
+		return Object.freeze(sidecar);
+	}
+
+	buildExportablePlugin(plugin, pluginName, pluginManager) {
+		const pluginReloadMetadata =
+			pluginManager &&
+			typeof pluginManager.getPluginReloadMetadata === 'function'
+				? pluginManager.getPluginReloadMetadata(pluginName)
+				: null;
+		const flatPluginReloadMetadata = this.buildFlatReloadMetadata(
+			pluginReloadMetadata,
+		);
 		const bridgeCommands = (plugin.capabilities?.invocationCommands || [])
-			.map(normalizeInvocationCommand)
+			.map(command => {
+				const normalizedCommand = normalizeInvocationCommand(command);
+				if (!normalizedCommand) {
+					return null;
+				}
+
+				const approvalSidecar = this.buildReadonlyApprovalSidecar(
+					pluginManager,
+					pluginName,
+					{},
+					{
+						commandName: normalizedCommand.commandName,
+						commandIdentifier: command.commandIdentifier,
+						exactToolName: buildBridgeToolName(
+							pluginName,
+							normalizedCommand.commandName,
+						),
+					},
+				);
+				const flatApprovalMetadata =
+					this.buildFlatApprovalMetadata(approvalSidecar);
+				const commandIdentitySidecar = buildReadonlyCommandIdentitySidecar({
+					commandName: normalizedCommand.commandName,
+					commandIdentifier:
+						command.commandIdentifier || normalizedCommand.commandName,
+					exactToolName: buildBridgeToolName(
+						pluginName,
+						normalizedCommand.commandName,
+					),
+				});
+
+				return {
+					...normalizedCommand,
+					commandIdentifier:
+						command.commandIdentifier || normalizedCommand.commandName,
+					exactToolName: commandIdentitySidecar.exactToolName,
+					...flatApprovalMetadata,
+					metadata: flatApprovalMetadata,
+					sidecar: Object.freeze({
+						approval: approvalSidecar,
+						identity: commandIdentitySidecar,
+					}),
+				};
+			})
 			.filter(Boolean);
 
 		if (bridgeCommands.length === 0) {
@@ -1406,6 +1672,14 @@ class SnowBridge {
 		}
 
 		const bridgeCapabilities = this.getBridgeCapabilities();
+		const manifestSidecar = this.buildReadonlyManifestSidecar(
+			pluginManager,
+			pluginName,
+			bridgeCommands,
+		);
+		const flatPluginApprovalMetadata = this.buildFlatApprovalMetadata(
+			manifestSidecar.approval,
+		);
 
 		return {
 			name: plugin.name || pluginName,
@@ -1415,15 +1689,23 @@ class SnowBridge {
 			toolId: buildBridgeToolId(pluginName),
 			displayName: plugin.displayName || plugin.name || pluginName,
 			description: normalizeBridgeText(plugin.description),
+			...flatPluginReloadMetadata,
+			...flatPluginApprovalMetadata,
+			metadata: {
+				...flatPluginReloadMetadata,
+				...flatPluginApprovalMetadata,
+			},
 			capabilityTags: buildCapabilityTags(bridgeCommands, bridgeCapabilities),
 			capabilities: {
 				invocationCommands: plugin.capabilities?.invocationCommands || [],
 			},
 			bridgeCommands,
+			sidecar: manifestSidecar,
 		};
 	}
 
 	sendManifestError(serverId, requestId, error) {
+		const envelopeMetadata = this.buildManifestEnvelopeMetadata(this.pluginManager);
 		this.sendToServer(serverId, {
 			type: 'vcp_manifest_response',
 			data: {
@@ -1431,6 +1713,7 @@ class SnowBridge {
 				status: 'error',
 				bridgeVersion: BRIDGE_VERSION,
 				vcpVersion: BRIDGE_VERSION,
+				...envelopeMetadata,
 				capabilities: this.getBridgeCapabilities(),
 				plugins: [],
 				error,
@@ -1467,7 +1750,7 @@ class SnowBridge {
 
 			const excludedTools = this.getExcludedTools();
 			const excludedKeywords = this.getExcludedDisplayKeywords();
-			const clientFilters = this.normalizeToolFilters(data.toolFilters);
+			const clientFilters = await this.resolveToolFilters(data.toolFilters);
 			const exportablePlugins = [];
 
 			for (const [pluginName, plugin] of pluginManager.plugins.entries()) {
@@ -1490,7 +1773,11 @@ class SnowBridge {
 					continue;
 				}
 
-				const exportablePlugin = this.buildExportablePlugin(plugin, pluginName);
+				const exportablePlugin = this.buildExportablePlugin(
+					plugin,
+					pluginName,
+					pluginManager,
+				);
 				const filteredPlugin = this.filterExportablePlugin(
 					exportablePlugin,
 					clientFilters,
@@ -1502,6 +1789,7 @@ class SnowBridge {
 				exportablePlugins.push(filteredPlugin);
 			}
 
+			const envelopeMetadata = this.buildManifestEnvelopeMetadata(pluginManager);
 			this.sendToServer(serverId, {
 				type: 'vcp_manifest_response',
 				data: {
@@ -1509,6 +1797,7 @@ class SnowBridge {
 					status: 'success',
 					bridgeVersion: BRIDGE_VERSION,
 					vcpVersion: BRIDGE_VERSION,
+					...envelopeMetadata,
 					capabilities: this.getBridgeCapabilities(),
 					plugins: exportablePlugins,
 				},
@@ -1563,14 +1852,20 @@ class SnowBridge {
 
 	async handleExecuteTool(serverId, message, pluginManager) {
 		const data = (message && message.data) || {};
-		const requestId = data.requestId;
-		const invocationId = data.invocationId || requestId;
-		const toolName = data.originName || data.toolName;
-		const toolId = data.toolId || buildBridgeToolId(toolName || '');
-		const publicName = data.publicName || data.toolName || toolName;
-		const toolArgs = data.toolArgs && typeof data.toolArgs === 'object'
-			? {...data.toolArgs}
-			: {};
+		const normalizedRequest = normalizeBridgeExecuteEnvelope(data, pluginManager, {
+			buildBridgeToolName,
+		});
+		const requestId = normalizedRequest.requestId;
+		const invocationId = normalizedRequest.invocationId || requestId;
+		const toolName = normalizedRequest.toolName;
+		const toolId =
+			normalizedRequest.toolId || buildBridgeToolId(toolName || '');
+		const publicName =
+			normalizedRequest.publicName || data.publicName || data.toolName || toolName;
+		const toolArgs =
+			normalizedRequest.toolArgs && typeof normalizedRequest.toolArgs === 'object'
+				? {...normalizedRequest.toolArgs}
+				: {};
 
 		try {
 			this.assertBridgeAccess(serverId, data);
@@ -1625,6 +1920,18 @@ class SnowBridge {
 						result,
 					}),
 				});
+
+				if (typeof pluginManager.ingestAsyncResultFile === 'function') {
+					try {
+						await pluginManager.ingestAsyncResultFile(toolName, taskId);
+					} catch (ingressError) {
+						if (this.debugMode) {
+							console.warn(
+								`[SnowBridge] Failed to ingest async callback sidecar for ${toolName}/${taskId}: ${ingressError.message}`,
+							);
+						}
+					}
+				}
 				return;
 			}
 

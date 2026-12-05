@@ -1,0 +1,8 @@
+{
+  "selectedExactToolNames": [
+    "vcp-servercodesearcher-searchcode"
+  ],
+  "toolDescriptions": {
+    "vcp-servercodesearcher-searchcode": "Search the current workspace for code matches."
+  }
+}
