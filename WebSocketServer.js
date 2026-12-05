@@ -178,6 +178,8 @@ async function handleDistributedPluginCallback(serverId, message) {
     }
 }
 
+const { BROWSER_NOTIFICATION_PATH, verifyBrowserNotificationTicket } = require('./modules/browserNotificationTicket');
+
 function initialize(httpServer, config) {
     if (!httpServer) {
         console.error('[WebSocketServer] Cannot initialize without an HTTP server instance.');
@@ -206,7 +208,7 @@ function initialize(httpServer, config) {
 
     upgradeHandler = (request, socket, head) => {
         if (isDraining) {
-            writeLog(`Rejecting WebSocket upgrade during draining: ${request.url}`);
+            writeLog('Rejecting WebSocket upgrade during draining.');
             try {
                 socket.destroy();
             } catch (e) {
@@ -217,6 +219,7 @@ function initialize(httpServer, config) {
 
         const parsedUrl = url.parse(request.url, true);
         const pathname = parsedUrl.pathname;
+        const browserNotification = pathname === BROWSER_NOTIFICATION_PATH;
 
         const vcpLogPathRegex = /^\/VCPlog\/VCP_Key=(.+)$/;
         const vcpInfoPathRegex = /^\/vcpinfo\/VCP_Key=(.+)$/; // 新增：VCPInfo 通道
@@ -236,7 +239,9 @@ function initialize(httpServer, config) {
         let clientType = null;
         let connectionKey = null;
 
-        if (vcpMatch && vcpMatch[1]) {
+        if (browserNotification) {
+            clientType = 'VCPLog';
+        } else if (vcpMatch && vcpMatch[1]) {
             clientType = 'VCPLog';
             connectionKey = vcpMatch[1];
             writeLog(`VCPLog client attempting to connect.`);
@@ -261,12 +266,15 @@ function initialize(httpServer, config) {
             connectionKey = adminPanelMatch[1];
             writeLog(`Admin Panel client attempting to connect.`);
         } else {
-            writeLog(`WebSocket upgrade request for unhandled path: ${pathname}. Ignoring.`);
+            writeLog('WebSocket upgrade request for unhandled path. Ignoring.');
             socket.destroy();
             return;
         }
 
-        if (serverConfig.vcpKey && connectionKey === serverConfig.vcpKey) {
+        const validCredential = browserNotification
+            ? verifyBrowserNotificationTicket(serverConfig.vcpKey, parsedUrl.query.ticket)
+            : serverConfig.vcpKey && connectionKey === serverConfig.vcpKey;
+        if (validCredential) {
             isAuthenticated = true;
         } else {
             writeLog(`${clientType} connection denied. Invalid or missing VCP_Key.`);
@@ -297,7 +305,8 @@ function initialize(httpServer, config) {
                 ws.clientId = clientId;
                 ws.clientType = clientType;
                 ws.clientIp = clientIp || null;
-                ws.deviceName = deviceName;
+                ws.deviceName = browserNotification ? 'AdminPanel-Vue-Notifications' : deviceName;
+                ws.browserNotification = browserNotification;
 
                 if (clientType === 'DistributedServer') {
                     const serverId = `dist-${clientId}`;
@@ -402,12 +411,27 @@ function initialize(httpServer, config) {
         }
         // 可以根据 ws.clientType 或其他标识符发送不同的欢迎消息
 
-        ws.on('message', (message) => {
+        ws.on('message', (message, isBinary) => {
+            let parsedMessage;
+            if (ws.browserNotification) {
+                // A browser ticket grants approval replies only, not general VCPLog writes.
+                if (!isBinary) {
+                    try { parsedMessage = JSON.parse(message); } catch { /* Rejected below. */ }
+                }
+                const data = parsedMessage?.data;
+                if (parsedMessage?.type !== 'tool_approval_response' ||
+                    typeof data?.requestId !== 'string' || !data.requestId.trim() ||
+                    typeof data.approved !== 'boolean' ||
+                    (data.reason !== undefined && typeof data.reason !== 'string')) {
+                    ws.close(1008, 'Only valid tool approval responses are allowed');
+                    return;
+                }
+            }
             ws.isAlive = true;
             const messageString = message.toString();
             
             try {
-                const parsedMessage = JSON.parse(message);
+                parsedMessage ??= JSON.parse(message);
                 
                 // ChromeObserver 的消息日志降级到 debugMode
                 if (ws.clientType === 'ChromeObserver' && serverConfig.debugMode) {

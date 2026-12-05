@@ -53,7 +53,7 @@ function normalizeConfig(config = {}) {
 }
 
 function isSensitiveKey(key) {
-    return typeof key === 'string' && SENSITIVE_KEY_PATTERN.test(key);
+    return typeof key === 'string' && (/^AdminPassword$/i.test(key) || SENSITIVE_KEY_PATTERN.test(key));
 }
 
 function isDataBase64Uri(value) {
@@ -184,6 +184,40 @@ function sanitizeValue(value, config, depth, seen, keyHint = '') {
     return value;
 }
 
+function containsProtectedCredentials(result, credentials) {
+    const markers = new Set();
+    for (const credential of credentials) {
+        if (typeof credential !== 'string' || !credential.length) continue;
+        markers.add(credential);
+        markers.add(JSON.stringify(credential).slice(1, -1));
+    }
+    if (!markers.size) return false;
+    return containsProtectedText(result, text => {
+        for (const marker of markers) {
+            if (text.includes(marker)) return true;
+        }
+        return false;
+    });
+}
+
+function containsProtectedText(result, matches) {
+    const pending = [result];
+    const seen = new WeakSet();
+    while (pending.length) {
+        const value = pending.pop();
+        if (typeof value === 'string') {
+            if (matches(value)) return true;
+        } else if (Buffer.isBuffer(value)) {
+            if (matches(value.toString('utf8'))) return true;
+        } else if (value && typeof value === 'object' && !seen.has(value)) {
+            seen.add(value);
+            if (value instanceof Error) pending.push(value.message, value.stack, value.cause);
+            for (const [key, child] of Object.entries(value)) pending.push(key, child);
+        }
+    }
+    return false;
+}
+
 function sanitizeToolResult(result, rawConfig = {}) {
     const config = normalizeConfig(rawConfig);
     if (!config.enabled) {
@@ -195,6 +229,7 @@ function sanitizeToolResult(result, rawConfig = {}) {
 
 module.exports = {
     DEFAULT_CONFIG,
+    containsProtectedCredentials,
     sanitizeToolResult,
     normalizeConfig,
     isSensitiveKey,

@@ -6,8 +6,10 @@ const { pathToFileURL } = require('url');
 const { cosineSimilarity } = require('../../EmbeddingUtils');
 const { findLastRealUserMessage } = require('../messageProcessor');
 const toolCallRecordStore = require('../toolCallRecordStore');
+const { referencesVault } = require('../protectedToolArgs');
 const jevRiverReranker = require('../jevRiverReranker'); // river semantic:N 的级联第二阶段
 const jevToolCallExp = require('../jevToolCallExp');
+const protocolCorrection = require('./protocolCorrection');
 const { NATIVE_CALL_ID } = require('../nativeToolLoop');
 
 const VCP_TIMED_CONTACTS_DIR = path.join(__dirname, '..', '..', 'VCPTimedContacts');
@@ -215,6 +217,7 @@ class ToolExecutor {
    */
   async execute(toolCall, clientIp, contextMessages = []) {
     const { name, args, river, vref, archeryNoReply } = toolCall;
+    if (referencesVault(args)) return this._createErrorResult(name, 'Tool arguments reference a protected resource.');
     if (toolCall[JEV_PLANNING_ERROR]) {
       return this._createErrorResult(name, toolCall[JEV_PLANNING_ERROR]);
     }
@@ -407,7 +410,10 @@ class ToolExecutor {
 
     // 检查插件是否存在
     if (!this.pluginManager.getPlugin(name)) {
-      const message = `未找到名为 "${name}" 的插件`;
+      const mismatch = protocolCorrection.buildRoleToolMismatchHint(name, args, { pluginManager: this.pluginManager });
+      const message = mismatch.isMismatch
+        ? `未找到名为 "${name}" 的插件。${mismatch.hint}`
+        : `未找到名为 "${name}" 的插件`;
       const errorResult = this._createErrorResult(name, message);
       toolCallRecordStore.finishRecord(recordHandle, {
         success: false,

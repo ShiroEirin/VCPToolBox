@@ -1,5 +1,25 @@
 # TDB 冷知识库系统开发文档
 
+> **现行后端**：Vexus 原生冷库不加载官方 TriviumDB SDK。历史段落中的 TriviumDB 图查询、稀疏混搜和 SDK 格式升级，不是现行接口或部署步骤。
+
+## 原生冷库启用与迁移
+
+- 每个库在冷库存储目录的活动代下使用独立 SQLite 文件，保存规范化相对路径、完整 chunk、FP32 原向量与 2-bit 双曲 metric 快照。索引不经过 Tag、RiverMemo 或热库；小批增删先通过精确补查与删除过滤生效，累计变更后重训当前库。原生 notify 驱动更新，启动和 overflow 时对账。
+- 安装包含新冷库接口的 [Vexus 原生模块](../rust-vexus-lite/package.json)。备份旧库，确认实际源目录、存储目录，并停止其他共用目录的旧库写入者。
+- **开机自动迁移**：启用 `TDB_KNOWLEDGE_ENABLED` 后，若没有原生活动代但发现旧库，主服务在子进程中自检，不等待迁移才启动。冷、热库默认共用模型签名，无需单独填写旧签名；仅使用独立冷模型的部署才需核对并配置 `TDB_KNOWLEDGE_LEGACY_MODEL_SIG`。可验证的库可独立上线：确认源文件不存在的条目不进入新索引；旧库主文件缺失、整库源文件缺失或现存条目需补向量时，该库暂缓，不影响其他库。暂停的库不会被启动扫描重建。不自动补向量，也不改写或删除旧数据；迁移存在排除项时不允许直接归档旧库。
+- **迁移标记**：已发布的原生活动指针阻止再次迁移。预检阻塞时，冷库存储目录的 `vexus-cold-migration-status.json` 保存原因，下次开机复用同配置的结果。可用 `TDB_KNOWLEDGE_MIGRATION_ALIASES`（JSON 对象）配置迁址；仅修复源文件或挂载时，改一次 `TDB_KNOWLEDGE_MIGRATION_RETRY` 再重启即可复查。
+- 对需要人工确认缺失项或补向量的库，仍可用 [迁移脚本](../scripts/migrate-vexus-cold.js) 只读预检。若旧向量曾使用不同的模型或配置，不应按共享签名复用；仅维度相同不够。
+
+```text
+node scripts/migrate-vexus-cold.js
+```
+
+- `--details` 列出缺失文件；在确认根目录、挂载和合法迁址正确前，不应视为真实删除。已改名的源文件使用 `--aliases` 提供 JSON 对象（旧相对路径 → 新相对路径），目标文件必须通过当前冷目录过滤。
+- 确认预检后使用 `--apply`。确认缺失项不应迁入时加 `--confirm-missing`；接受仅为未匹配 chunk 调用向量接口时加 `--allow-embed`。不支持的格式、非预期 WAL 或缺少文件清单的库不会默默重建；可用重复的 `--defer` 暂缓指定库，原文件保留，运行时不扫描这些库。当前无 SDK 读取器只接受已识别的磁盘布局 5、7、15，不以 npm 版本号推断兼容性。
+- 脚本逐条验证落盘文本与 FP32 字节，重开检索并再次复核源文件，然后才发布活动指针。迁移完成后设 `TDB_KNOWLEDGE_ENABLED=true` 并启动服务。默认不自动删除旧文件。
+- 新库验收后，先用 `--archive-legacy` 查看归档计划。确认服务及旧库写入者都已停机，再添加 `--apply --confirm-server-stopped`。只有不含延期或阻塞库、且旧文件与迁移时指纹一致，才允许把旧数据移入可回退的归档。
+- Docker Desktop 可选用 [Compose](../docker-compose.yml) 中的冷存储命名卷；先离线复制完整旧库或已发布的原生代，再启用，不能用空卷盖住旧数据。全目录 bind mount 启动时使用镜像的 Vexus 匿名卷，镜像升级时需更新匿名卷。源文件目录与数据库目录都应持久挂载。
+
 > **2026-10-19 热层换芯说明：** 热记忆检索已移植 TDB 0.8.9 同源 QuIVer 内核，静态链接进现有 Rust 原生模块；热层仍以 SQLite 为唯一事实源，使用自定派生资产与双槽背书，并未改成冷知识库的完整数据库格式。本轮不修改冷知识库管理器及其 JS 入口，后续下沉另行实施。热层源码与隔离产物验证范围见[换芯验收记录](TDB089换芯施工与验收记录-2026-10-19.md)；本文原有测试结论属于原冷库版本，不代表本轮生产切换验收。
 
 **开发日期：** 2026-06-01
@@ -51,7 +71,7 @@ VCPToolBox 现有的浪潮记忆系统（[`KnowledgeBaseManager.js`](../Knowledg
 
 ### 3.1 TDBKnowledge.js（冷知识库管理器）
 
-文件：[`TDBKnowledge.js`](../TDBKnowledge.js)
+历史实现：旧 TriviumDB 管理器已退役。现行入口为 [Vexus 冷知识库管理器](../modules/nativeColdKnowledge.js)；本节仅记录旧实现。
 
 职责：面向 `knowledge/` 下的多个一级目录，每个目录构建一个独立的 TriviumDB 知识库（`.tdb` 单文件），负责扫描、入库、更新、删除、检索。
 
@@ -203,7 +223,7 @@ AI 调用 LightMemo (query 含 [知识库])
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `TDB_KNOWLEDGE_ENABLED` | `true` | 是否启用冷知识库 |
+| `TDB_KNOWLEDGE_ENABLED` | `false` | 启用 Vexus 冷知识库和首次开机旧库自检 |
 | `TDB_KNOWLEDGE_ROOT_PATH` | `./knowledge` | 冷知识库根目录 |
 | `TDB_KNOWLEDGE_STORE_PATH` | `./VectorStoreTDB` | TriviumDB 库与 meta 存储目录 |
 | `TDB_KNOWLEDGE_FULL_SCAN_ON_STARTUP` | `true` | 启动全量扫描 |
@@ -234,7 +254,7 @@ Plugin.js loadPlugins() (LightMemo 初始化时)
 
 | 文件 | 改动 |
 |------|------|
-| [`TDBKnowledge.js`](../TDBKnowledge.js) | 新建：冷知识库管理器 |
+| 旧 TriviumDB 冷知识库管理器（已退役） | 历史版本曾新增该管理器 |
 | [`server.js`](../server.js) | 引入并初始化 TDB；注入 PluginManager；关闭钩子 |
 | [`Plugin.js`](../Plugin.js) | 新增 `setTdbKnowledgeManager()`；向 LightMemo 注入 |
 | [`Plugin/LightMemo/LightMemo.js`](../Plugin/LightMemo/LightMemo.js) | 新增冷知识库分流、检索、格式化 |
@@ -273,7 +293,7 @@ Plugin.js loadPlugins() (LightMemo 初始化时)
 
 ### VCP 启动自动升级（TriviumDB 0.9.3）
 
-Windows/Linux 常规更新和 Docker 构建会安装匹配 SDK 的迁移器；只更新源码的部署须先运行 `npm run build:tdb-migrator`，也可用 `TDB_KNOWLEDGE_MIGRATOR` 指定经验证的本地可执行文件。启动不下载、不编译。不要让其他部署、离线客户端或同步任务并行写入同一冷库目录。
+旧迁移脚本只保留供离线使用，依赖的匹配版本 SDK 和迁移器须在隔离环境准备；不要把 SDK 装回生产环境。离线操作应使用数据库副本，并避免与其他部署、离线客户端或同步任务并行写同一冷库目录。
 
 TDB 在 watcher 与入库 worker 启动前检查主文件格式。旧库冻结后交给官方执行器迁到 `.tdb-generations/`，再用当前 SDK 重开，并核对 SQLite 中已有节点引用。通过后以 SQLite 事务记录发布路径，随后解冻；原文件组保留，不能用旧版本 VCP 自动回退，否则会读到过时的旧库。迁移失败时只冻结相关库，保留入库任务并在冷库诊断中报告原因；修复原因后重启重试。从旧格式迁移或手工回滚前，应备份完整冷库目录（含隐藏代际目录与 SQLite 文件组）。
 
