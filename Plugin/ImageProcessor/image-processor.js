@@ -3,6 +3,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
 const Database = require('better-sqlite3');
+const trust = require('../../modules/trustRuntime');
 
 // 多模态配置真相源（JSON 优先 > config.env），支持热更新
 let multiModalConfigStore = null;
@@ -18,7 +19,7 @@ let fetchInstance = null; // Cache fetch instance
 
 /**
  * 将 plugin manifest 解析得到的 config（基于 ENV）与 multimodal-config.json 真相源合并。
- * 真相源的字段会覆盖同名 ENV 字段；其它字段（API_URL/API_Key/DebugMode 等）保持不变。
+ * 真相源的字段会覆盖同名 ENV 字段；上游地址和密钥由宿主信任库统一提供。
  */
 function mergeWithJsonStore(baseConfig) {
     if (!multiModalConfigStore) return baseConfig;
@@ -104,6 +105,11 @@ function normalizeUrl(url) {
 }
 
 async function translateMediaAndCacheInternal(base64DataWithPrefix, mediaIndexForLabel, currentConfig) {
+    const { signal, forRecall } = currentConfig;
+    const formatDescription = description => forRecall
+        ? `媒体 ${mediaIndexForLabel + 1}：${description}`
+        : `[MULTIMODAL_DATA_${mediaIndexForLabel + 1}_Info: ${description}]`;
+    signal?.throwIfAborted();
     const fetch = await getFetch();
     const base64PrefixPattern = /^data:(image|audio|video)\/[^;]+;base64,/;
     const pureBase64Data = base64DataWithPrefix.replace(base64PrefixPattern, '');
@@ -116,24 +122,27 @@ async function translateMediaAndCacheInternal(base64DataWithPrefix, mediaIndexFo
         const cachedRow = db.prepare('SELECT description FROM multimodal_cache WHERE hash = ?').get(hash);
         if (cachedRow) {
             console.log(`[MultiModalProcessor] Cache hit (hash: ${hash}) for media ${mediaIndexForLabel + 1}.`);
-            return `[MULTIMODAL_DATA_${mediaIndexForLabel + 1}_Info: ${cachedRow.description}]`;
+            return formatDescription(cachedRow.description);
         }
     } catch (dbError) {
         console.error('[MultiModalProcessor] DB Query error:', dbError);
     }
 
     console.log(`[MultiModalProcessor] Translating media ${mediaIndexForLabel + 1} (hash: ${hash})...`);
-    if (!currentConfig.MultiModalModel || !currentConfig.MultiModalPrompt || !currentConfig.API_Key || !currentConfig.API_URL) {
+    const { apiUrl, apiKey } = trust.upstream();
+    if (!currentConfig.MultiModalModel || !currentConfig.MultiModalPrompt || !apiKey || !apiUrl) {
         console.error('[MultiModalProcessor] Multimodal translation config incomplete.');
+        if (forRecall) return null;
         return `[MULTIMODAL_DATA_${mediaIndexForLabel + 1}_Info: 多模态数据转译服务配置不完整]`;
     }
 
-    const apiUrl = normalizeUrl(currentConfig.API_URL);
+    const endpoint = `${normalizeUrl(apiUrl).replace(/\/+$/, '')}/v1/chat/completions`;
     const maxRetries = 3;
     let attempt = 0;
     let lastError = null;
 
     while (attempt < maxRetries) {
+        signal?.throwIfAborted();
         attempt++;
         try {
             const payload = {
@@ -151,11 +160,12 @@ async function translateMediaAndCacheInternal(base64DataWithPrefix, mediaIndexFo
                 payload.extra_body = { thinking_config: { thinking_budget: currentConfig.MultiModalModelThinkingBudget } };
             }
 
-            const fetchResponse = await fetch(`${apiUrl}/v1/chat/completions`, {
+            const fetchResponse = await fetch(endpoint, {
                 method: 'POST',
+                signal,
                 headers: { 
                     'Content-Type': 'application/json', 
-                    'Authorization': `Bearer ${currentConfig.API_Key}`,
+                    'Authorization': `Bearer ${apiKey}`,
                     // Optimization: Disable keep-alive for the first failed attempt if it's a socket error
                     'Connection': attempt > 1 ? 'keep-alive' : 'close' 
                 },
@@ -185,13 +195,14 @@ async function translateMediaAndCacheInternal(base64DataWithPrefix, mediaIndexFo
                     console.error('[MultiModalProcessor] DB Save error:', dbSaveError);
                 }
 
-                return `[MULTIMODAL_DATA_${mediaIndexForLabel + 1}_Info: ${cleanedDescription}]`;
+                return formatDescription(cleanedDescription);
             } else if (description) {
                 lastError = new Error(`Description too short (length: ${description.length}, attempt ${attempt}).`);
             } else {
                 lastError = new Error(`No description found in API response (attempt ${attempt}).`);
             }
         } catch (error) {
+            signal?.throwIfAborted();
             lastError = error;
             console.error(`[MultiModalProcessor] Error translating media ${mediaIndexForLabel + 1} (attempt ${attempt}):`, error.message);
             
@@ -207,6 +218,7 @@ async function translateMediaAndCacheInternal(base64DataWithPrefix, mediaIndexFo
         if (attempt < maxRetries) await new Promise(resolve => setTimeout(resolve, 500));
     }
     console.error(`[MultiModalProcessor] Failed to translate media ${mediaIndexForLabel + 1} after ${maxRetries} attempts.`);
+    if (forRecall) return null;
     return `[MULTIMODAL_DATA_${mediaIndexForLabel + 1}_Info: 多模态数据转译失败: ${lastError ? lastError.message.substring(0, 100) : '未知错误'}]`;
 }
 
@@ -251,13 +263,22 @@ module.exports = {
                             translateMediaAndCacheInternal(base64Url, globalMediaIndexForLabel++, currentConfig)
                         );
                         const translatedTextsInChunk = await Promise.all(translationPromisesInChunk);
-                        allTranslatedMediaTexts.push(...translatedTextsInChunk);
+                        allTranslatedMediaTexts.push(...translatedTextsInChunk.filter(Boolean));
                     }
+                    // A failed translation is not a search query. Keep the original
+                    // media if none succeeded so the bridge can fall back to text.
+                    if (!allTranslatedMediaTexts.length) continue;
 
                     let userTextPart = contentWithoutMedia.find(p => p.type === 'text');
                     if (!userTextPart) {
                         userTextPart = { type: 'text', text: '' };
                         contentWithoutMedia.unshift(userTextPart);
+                    }
+                    // The chat preamble is boilerplate for a retrieval query.
+                    if (currentConfig.forRecall) {
+                        userTextPart.text = [userTextPart.text, ...allTranslatedMediaTexts].filter(Boolean).join('\n');
+                        msg.content = contentWithoutMedia;
+                        continue;
                     }
                     const insertPrompt = currentConfig.MediaInsertPrompt || "[多模态数据信息已提取:]";
                     userTextPart.text = (userTextPart.text ? userTextPart.text.trim() + '\n' : '') +

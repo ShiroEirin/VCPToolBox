@@ -34,6 +34,29 @@ test('keeps discovery edges but reviews unique chunks, recovers a correction by 
     assert.equal(result.diagnostics.nodes.some(n => n.id === 4), false);
 });
 
+test('default Jev thresholds include at 0.6 and expand at 0.7', async () => {
+    for (const [include, expand, expectedChunks, expectedExpansions] of [
+        [0.59, 0.70, 0, 0],
+        [0.60, 0.69, 1, 0],
+        [0.60, 0.70, 1, 1]
+    ]) {
+        let expansions = 0;
+        const engine = createMemoryThread({
+            gate, embed: async () => [[100]],
+            search: async ({ seed }) => {
+                if (seed) return [hit(1)];
+                expansions++;
+                return [];
+            },
+            hydrate: async () => [row(1, 'raw', 0)],
+            review: async () => ({ include, expand })
+        });
+        const result = await engine.run({ query: 'x', diaries: ['allowed'] });
+        assert.equal(result.chunks.length, expectedChunks);
+        assert.equal(expansions, expectedExpansions);
+    }
+});
+
 test('invalid Jev output is unknown, not a rejection', async () => {
     const engine = createMemoryThread({ gate, embed: async () => [[100]], search: async () => [hit(1)],
         hydrate: async () => [row(1, 'raw', 0)], review: async () => ({ include: null }) });
@@ -149,6 +172,33 @@ test('LightMemo investigation skips hard-excluded suffixes and Root in all and s
     assert.deepEqual(seen, [['日记', 'timeline草稿'], ['日记']]);
 });
 
+test('LightMemo investigate returns Markdown in the standard tool text envelope', async t => {
+    const plugin = Object.create(require('../Plugin/LightMemo/LightMemo'));
+    const investigation = require('../modules/lightMemoInvestigation');
+    const chunks = [
+        { id: 9, index: '日记', path: '日记/2026-01-15.md', recordedAt: '2026-01-15', ordinal: 0, text: '第一行\r\n第二行' },
+        { id: 3, index: '日记', recordedAt: null, ordinal: 1, text: '日期未标注的原文' }
+    ];
+    const investigate = t.mock.method(investigation, 'investigate', async () => ({
+        status: 'partial', reasons: ['wave-budget'], chunks, truncated: true, confidenceExclusiveFloor: 0.8
+    }));
+    const output = await plugin.processToolCall({ command: 'investigate' });
+    assert.equal(output.status, 'success');
+    assert.equal(output.result.content.length, 1);
+    const [entry] = output.result.content;
+    assert.equal(entry.type, 'text');
+    assert.match(entry.text, /^# LightMemo 调查报告\n/);
+    assert.match(entry.text, /部分完成[\s\S]*wave-budget[\s\S]*Token 预算/);
+    assert.match(entry.text, /2026-01-15 · 片段 9[\s\S]*来源：日记\/2026-01-15\.md/);
+    assert.match(entry.text, /第一行\r\n第二行[\s\S]*日期未知 · 片段 3[\s\S]*日期未标注的原文/);
+
+    investigate.mock.mockImplementation(async () => ({
+        status: 'complete', reasons: [], chunks: [], truncated: false, confidenceExclusiveFloor: null
+    }));
+    const empty = await plugin.processToolCall({ mode: '调查' });
+    assert.match(empty.result.content[0].text, /没有可返回的原文片段/);
+});
+
 test('seed probe without parent computes finite quality and prioritizes high-quality newer chunk IDs before reject early-stop', async () => {
     const { screenProbe } = require('../modules/memoryThreadFrontier');
     const sample = [
@@ -201,4 +251,19 @@ test('getBM25DiaryCandidates tolerates missing diary directories while propagati
         processor.getBM25DiaryCandidates('__denied_dir__', '测试脉络查询', 4, 'body'),
         { code: 'EACCES' }
     );
+});
+
+
+test('LightMemo investigation defaults to 32000 tokens and accepts up to 200000', async () => {
+    const { investigate } = require('../modules/lightMemoInvestigation');
+    const { createMemoryThreadTool } = require('../modules/memoryThreadBackend');
+    const run = createMemoryThreadTool({
+        service: { run: async () => ({ status: 'complete', reasons: [], chunks: [], diagnostics: { nodes: [] } }) },
+        countTokens: () => 40_000
+    });
+    const invoke = args => investigate({ query: 'q', folder: '日记', ...args }, async () => ['日记'], [],
+        (input, options) => run(input, options).then(() => input.tokenBudget));
+    assert.equal(await invoke({}), 32_000);
+    assert.equal(await invoke({ tokenBudget: '200000' }), 200_000);
+    await assert.rejects(invoke({ tokenBudget: 200_001 }), /tokenBudget/);
 });

@@ -7,6 +7,7 @@ const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
 const { NATIVE_CALL_ID, collectStreamToolCalls, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
+const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
 
 const {
   extractReasoningText,
@@ -204,6 +205,15 @@ class StreamHandler {
         const TOOL_TAIL_TIMEOUT_MS = 15000;
         const configuredIdleTimeout = Number(process.env.STREAM_CHUNK_IDLE_TIMEOUT_MS);
         const CHUNK_IDLE_TIMEOUT = Number.isFinite(configuredIdleTimeout) && configuredIdleTimeout > 0 ? configuredIdleTimeout : 90000; // 默认 90 秒（可通过 STREAM_CHUNK_IDLE_TIMEOUT_MS 配置）
+        // ── 内容静默告警 ──────────────────────────────────────
+        // chunkIdleTimer 挂在网络字节层：任何字节（空 delta、keepalive、role 包）
+        // 都会重置它，因此它只能发现「连接断了」，发现不了「连接活着但模型不吐字」。
+        // 这里换一个语义：只有真正的正文或思考内容到达才重置。
+        // 静默超时不掐流，只向客户端追加一条可见提示，让用户知道可以停下来重发。
+        let contentSilenceTimer = null;
+        let contentSilenceWarned = false;
+        const configuredSilence = Number(process.env.STREAM_CONTENT_SILENCE_MS);
+        const CONTENT_SILENCE = Number.isFinite(configuredSilence) && configuredSilence > 0 ? configuredSilence : 120000; // 默认 120 秒
         let message = { content: '', reasoning_content: '' };
         let clientReasoningBlockOpen = false;
         let clientReasoningEndsWithNewline = false;
@@ -255,6 +265,8 @@ class StreamHandler {
           if (isInitialCall && parsedData?.usage) finalContextStore.recordUpstreamUsage(id, parsedData.usage);
           // 每一轮的真实用量都用来校准下一轮的预算估算。
           if (parsedData?.usage) budgetGuard?.noteUsage(parsedData.usage, aiResponse?.vcpAttemptModel);
+          // 断点压缩按每轮的实际用量判断有没有过线。
+          this.context.loopCompaction?.noteUsage(parsedData?.usage);
           if (parsedData?.error) {
             invalidPayload = true;
             hasPayloadError = true;
@@ -295,7 +307,12 @@ class StreamHandler {
             // 客户端展示转换在独立副本上进行，避免进入 VCP Loop、OneRing 和日记。
             message.reasoning_content += reasoningText;
           }
-          if (delta?.content || reasoningText) refreshToolTailTimer();
+          if (delta?.content || reasoningText) {
+            refreshToolTailTimer();
+            // 真正的模型产出：重置内容静默计时，并解除已告警状态（后续再静默可再次提示）
+            contentSilenceWarned = false;
+            armContentSilence();
+          }
         };
 
         const transformParsedDataForClient = (parsedData) => {
@@ -494,6 +511,7 @@ class StreamHandler {
           streamSettled = true;
           if (toolTailTimer) clearTimeout(toolTailTimer);
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           if (keepAliveTimer) clearInterval(keepAliveTimer);
           abortController?.signal.removeEventListener('abort', abortHandler);
           writeClientReasoningCloseChunk();
@@ -528,6 +546,7 @@ class StreamHandler {
         // 则判定上游流已冻结，主动中止并 resolve，防止无限挂起
         const resetChunkIdleTimer = () => {
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           chunkIdleTimer = setTimeout(() => {
             if (streamSettled || streamAborted) return;
             if (takeToolTail('upstream_idle')) return;
@@ -543,13 +562,48 @@ class StreamHandler {
             resolve(outcome);
           }, CHUNK_IDLE_TIMEOUT);
         };
+        /**
+         * 内容静默计时：只有实质内容到达才重置。
+         * 空 delta / keepalive / role 包一律不算，这正是与 chunkIdleTimer 的区别。
+         * 超时后发一条可见提示，但不中止流——用户可能只是遇到慢模型。
+         */
+        const armContentSilence = () => {
+          if (contentSilenceTimer) clearTimeout(contentSilenceTimer);
+          contentSilenceTimer = setTimeout(() => {
+            if (streamSettled || streamAborted) return;
+            if (contentSilenceWarned) return;
+            contentSilenceWarned = true;
+            console.warn(
+              `[Stream ContentSilence] No content or reasoning for ${CONTENT_SILENCE / 1000}s. ` +
+              'Not aborting; notified client.'
+            );
+            if (!res.writableEnded && !res.destroyed) {
+              try {
+                res.write(`data: ${JSON.stringify({
+                  object: 'chat.completion.chunk',
+                  model: originalBody?.model,
+                  choices: [{
+                    index: 0,
+                    delta: {
+                      content: `\n\n⚠️ 已有 ${CONTENT_SILENCE / 1000} 秒未收到模型输出（思考与正文均无），可能已卡住。可点停止后重发。\n\n`
+                    },
+                    finish_reason: null
+                  }]
+                })}\n\n`);
+              } catch (_) { /* 写失败说明连接已断，交给既有断流逻辑处理 */ }
+            }
+          }, CONTENT_SILENCE);
+        };
+
         resetChunkIdleTimer(); // 启动首次空闲计时
+        armContentSilence();   // 启动内容静默计时
 
         const abortHandler = () => {
           if (streamSettled) return;
           streamAborted = true;
           if (keepAliveTimer) clearInterval(keepAliveTimer);
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           if (DEBUG_MODE) console.log('[Stream Abort] Abort signal received, stopping stream processing.');
           if (abortController?.signal) abortController.signal.removeEventListener('abort', abortHandler);
           if (aiResponse.body && !aiResponse.body.destroyed) aiResponse.body.destroy();
@@ -567,6 +621,7 @@ class StreamHandler {
           streamAborted = true;
           if (keepAliveTimer) clearInterval(keepAliveTimer);
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           if (abortController?.signal) abortController.signal.removeEventListener('abort', abortHandler);
           resolve(result());
         });
@@ -627,6 +682,7 @@ class StreamHandler {
           upstreamEnded = true;
           if (keepAliveTimer) clearInterval(keepAliveTimer);
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           const remainingString = decoder.end();
           if (remainingString) {
             sseLineBuffer += remainingString;
@@ -682,6 +738,7 @@ class StreamHandler {
           if (toolTailTimer) clearTimeout(toolTailTimer);
           if (keepAliveTimer) clearInterval(keepAliveTimer);
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           if (abortController?.signal) abortController.signal.removeEventListener('abort', abortHandler);
           if (streamAborted || streamError.name === 'AbortError' || streamError.type === 'aborted') {
             streamAborted = true;
@@ -721,6 +778,20 @@ class StreamHandler {
      * 已向客户端说明并结束响应，调用方应退出循环。
      * 超预算时先把本轮之前的工具结果压缩成摘要（当前轮不动），仍然超才停止。
      */
+    // 断点压缩（modules/vcpLoop/breakpointCompaction.js）：工具结果之后、派发下一轮之前是一个断点。
+    // 过了压缩线就在旁边发存档；存档回来了，把切点之前的消息换成存档（原地改），本轮保护起点随之前移。
+    const loopBreakpoint = async (roundStartIndex) => {
+      const loopCompaction = this.context.loopCompaction;
+      if (!loopCompaction) return roundStartIndex;
+      loopCompaction.atBreakpoint({ kind: 'tool', gateBusy: gateBusyAt(this.context), messages: currentMessagesForLoop });
+      const spliced = await loopCompaction.spliceAt(currentMessagesForLoop);
+      return spliced ? roundStartIndex - (spliced.replaced - (currentMessagesForLoop.length - spliced.kept)) : roundStartIndex;
+    };
+    // 记下每一轮实际发出的请求：存档用同一份请求体加一句指令发出，命中缓存。
+    const noteLoopSend = (body, round) => this.context.loopCompaction?.noteSent({
+      round, sentCount: body.messages?.length ?? 0, loopCount: currentMessagesForLoop.length, body,
+    });
+
     const prepareLoopRequest = (roundStartIndex) => {
       const build = () => projectToolBatchForUpstream({ ...originalBody, messages: currentMessagesForLoop, stream: true });
       let body = build();
@@ -1139,6 +1210,8 @@ class StreamHandler {
         if (res.writableEnded || res.destroyed || abortController?.signal.aborted) return;
         const content = formatToolResultBatch(visibleToolResults, enableRoleDivider);
         if (!content) return;
+        // 断点压缩：这一批的时间戳是这一轮存档的契约点（Chat 原样存进历史，下一句按它接续）。
+        this.context.loopCompaction?.noteBatch(content);
         res.write(`data: ${JSON.stringify({
           id: `chatcmpl-vcp-batch-${Date.now()}`,
           object: 'chat.completion.chunk',
@@ -1151,7 +1224,7 @@ class StreamHandler {
       // 执行 Archery 调用
       const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
-          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop);
+          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
           const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
           if (isError) {
@@ -1206,7 +1279,9 @@ class StreamHandler {
 
         if (this.context.handoffGate?.isReady()) await waitForHandoff();
         if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
-        const archeryLoopBody = prepareLoopRequest(roundStartIndex);
+        const archeryRoundStart = await loopBreakpoint(roundStartIndex);
+        if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
+        const archeryLoopBody = prepareLoopRequest(archeryRoundStart);
         if (!archeryLoopBody) { completed = false; break; }
         const nextAiAPIResponse = await fetchWithRetry(
           `${apiUrl}/v1/chat/completions`,
@@ -1220,7 +1295,8 @@ class StreamHandler {
             body: JSON.stringify(archeryLoopBody),
             signal: abortController.signal,
           },
-          { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates }
+          { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
+            noteLoopDispatch: noteLoopSend(archeryLoopBody, recursionDepth + 2) }
         );
 
         if (nextAiAPIResponse.ok) {
@@ -1282,7 +1358,7 @@ class StreamHandler {
       loopKeepAliveTimer.unref?.();
       let toolResults;
       try {
-        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop);
+        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
       } catch (toolExecErr) {
         clearInterval(loopKeepAliveTimer);
         throw toolExecErr;
@@ -1374,7 +1450,9 @@ class StreamHandler {
       try {
         if (this.context.handoffGate?.isReady()) await waitForHandoff();
         if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
-        const loopBody = prepareLoopRequest(roundStartIndex);
+        const loopRoundStart = await loopBreakpoint(roundStartIndex);
+        if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
+        const loopBody = prepareLoopRequest(loopRoundStart);
         if (!loopBody) { completed = false; break; }
         nextAiAPIResponse = await fetchWithRetry(
           `${apiUrl}/v1/chat/completions`,
@@ -1388,7 +1466,8 @@ class StreamHandler {
             body: JSON.stringify(loopBody),
             signal: abortController.signal,
           },
-          { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates }
+          { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
+            noteLoopDispatch: noteLoopSend(loopBody, recursionDepth + 2) }
         );
       } finally {
         clearInterval(loopKeepAliveTimer);
@@ -1451,7 +1530,7 @@ class StreamHandler {
         res.write(`data: ${JSON.stringify({
           id: `chatcmpl-VCP-final-length-${Date.now()}`,
           object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool-limit' }],
         })}\n\n`);
         res.write('data: [DONE]\n\n', () => {
           try { res.end(); } catch (e) { }

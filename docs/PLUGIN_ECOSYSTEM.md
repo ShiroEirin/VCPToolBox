@@ -427,6 +427,7 @@ module.exports = {
 | `configSchema` | object | 可选 | 配置项定义 |
 | `capabilities` | object | 可选 | 能力声明 |
 | `dependencies` | object | 可选 | 外部依赖声明 |
+| `agentCallable` | boolean | 可选 | 默认 `true`。设为 `false` 时，插件保留在管理面板和 `VCPToolBridge` 清单中，退出模型工具提示词、动态发现和 JEV 路由，模型直接调用和定时调用均被拒绝。 |
 | `requiresAdmin` | boolean | 可选 | 是否需要管理员授权 |
 | `hasApiRoutes` | boolean | 可选 | 是否注册 API 路由 |
 | `refreshIntervalCron` | string | static 必需 | 刷新周期（cron 表达式） |
@@ -542,6 +543,23 @@ module.exports = {
   }
 }
 ```
+
+`invocationCommands[]` 可以附带 `parameters` 数组，供外部工具桥读取。每项用 `name`（与插件实际接收的字段同名，区分大小写）、`type`、`required` 和 `description` 描述调用参数。以科学计算器为例：
+
+```json
+{
+  "commandIdentifier": "SciCalculatorRequest",
+  "invocation": { "injectCommand": false },
+  "description": "计算数学表达式。",
+  "parameters": [
+    { "name": "expression", "type": "string", "required": true, "description": "待计算的数学表达式，如 sqrt(81) + 2。" }
+  ]
+}
+```
+
+`VCPToolBridge` 随命令清单透传这些字段。原有文本调用继续使用 `description` 和 `example`，参数校验由插件处理。省略 `parameters` 表示未提供结构化声明。插件配置项见 `configSchema`，JEV 路由参数见 `jev.commands`。
+
+`parameters: []` 用于已确认无参的方法。`invocation` 仅供桥接客户端组装参数：`{"command":"memory_ab"}` 指定发送给插件的命令值，`{"injectCommand":false}` 省略 `command`。两者互斥。未提供映射时，桥接客户端可依次使用 `command`、`commandIdentifier`。例如 LightMemo 的 `MemoryAB` 方法发出 `command: "memory_ab"`，`SearchRAG` 直接发送查询参数。模型只填业务参数。
 
 ### 3.6 dependencies 字段
 

@@ -6,6 +6,7 @@ const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
 const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
+const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
 
 const {
   buildClientVisibleContent,
@@ -109,10 +110,33 @@ async function readNonStreamResponseWithSemanticRetry({
     const upstreamAttempt = timelineTrace?.responses.get(response);
     timelineTrace?.emit('upstream_body_read_started', { attempt: upstreamAttempt });
     let arrayBuffer;
+    // 非流式没有增量可观测，整段正文要等 arrayBuffer 一次性返回，
+    // 因此用户侧完全没有「还在动」的迹象。这里挂一个静默计时，
+    // 超时就留下明确日志，便于事后判断是上游挂起还是本机问题。
+    // 阈值与流式侧同名环境变量族保持一致，可用 NONSTREAM_CONTENT_SILENCE_MS 覆盖。
+    const configuredSilence = Number(process.env.NONSTREAM_CONTENT_SILENCE_MS);
+    const CONTENT_SILENCE = Number.isFinite(configuredSilence) && configuredSilence > 0 ? configuredSilence : 120000;
+    let silenceTimer = null;
+    let silenceWarned = false;
+    const armSilence = () => {
+      if (silenceTimer) clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => {
+        if (silenceWarned) return;
+        silenceWarned = true;
+        console.warn(
+          `[NonStream ContentSilence] ${label}: 上游已 ${CONTENT_SILENCE / 1000}s 未返回响应体 ` +
+          `(attempt ${attempt + 1}/${maxAttempts})。非流式无法中途通知客户端，建议改用流式输出。`
+        );
+        timelineTrace?.emit('upstream_body_read_silent', { attempt: upstreamAttempt, silenceMs: CONTENT_SILENCE });
+      }, CONTENT_SILENCE);
+    };
+    armSilence();
     try {
       arrayBuffer = await response.arrayBuffer();
+      if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
       timelineTrace?.emit('upstream_body_read_finished', { attempt: upstreamAttempt });
     } catch (error) {
+      if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
       const code = error?.code;
       const errorCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined;
       timelineTrace?.emit('upstream_body_read_failed', { attempt: upstreamAttempt, errorCode });
@@ -125,7 +149,9 @@ async function readNonStreamResponseWithSemanticRetry({
         response,
         text: responseText,
         semanticRetryTriggered: attempt > 0,
-        semanticRetryExhausted: false
+        semanticRetryExhausted: false,
+        silenceWarned,
+        silenceSeconds: silenceWarned ? CONTENT_SILENCE / 1000 : 0
       };
     }
 
@@ -265,16 +291,24 @@ class NonStreamHandler {
       return translatedContent;
     };
 
-    const fetchNonStreamCompletion = (body, label) => fetchWithRetry(
-      `${apiUrl}/v1/chat/completions`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify(projectToolBatchForUpstream(body)),
-        signal: abortController.signal,
-      },
-      { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace }
-    );
+    // round：工具循环的轮次，给断点压缩记下这一轮实际发出的请求（存档用同一份请求体，命中缓存）。
+    const fetchNonStreamCompletion = (body, label, round = null) => {
+      const projected = projectToolBatchForUpstream(body);
+      const noteLoopDispatch = round ? this.context.loopCompaction?.noteSent({
+        round, sentCount: projected.messages?.length ?? 0, loopCount: body.messages?.length ?? 0, body: projected,
+      }) : null;
+      return fetchWithRetry(
+        `${apiUrl}/v1/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify(projected),
+          signal: abortController.signal,
+        },
+        { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace,
+          noteLoopDispatch }
+      );
+    };
 
     const firstReadResult = await readNonStreamResponseWithSemanticRetry({
       initialResponse: firstAiAPIResponse,
@@ -287,11 +321,17 @@ class NonStreamHandler {
     });
     firstAiAPIResponse = firstReadResult.response;
     const aiResponseText = firstReadResult.text;
+    // 非流式无法在等待中途通知用户，只能在拿到响应后把「曾经静默多久」补进正文，
+    // 让用户至少知道这一轮为什么慢，而不是以为系统坏了。
+    const nonStreamSilenceNotice = (firstReadResult.silenceWarned && firstReadResult.silenceSeconds)
+      ? `\n\n⚠️ 本轮上游曾 ${firstReadResult.silenceSeconds} 秒无任何返回，可能响应缓慢或中途卡顿。如后续仍无内容，建议改用流式输出。\n`
+      : '';
     const noteUpstreamUsage = (responseText, isInitial = false) => {
       try {
         const usage = JSON.parse(responseText)?.usage;
         if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
         budgetGuard?.noteUsage(usage, isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+        this.context.loopCompaction?.noteUsage(usage); // 断点压缩按每轮的实际用量判断有没有过线
       } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
     };
     noteUpstreamUsage(aiResponseText, true);
@@ -375,6 +415,19 @@ class NonStreamHandler {
     let currentParsedResponse = initParsedResponse;
     let nativeTerminalResponse = null;
     let currentMessagesForNonStreamLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
+    // 断点压缩（modules/vcpLoop/breakpointCompaction.js）：工具结果之后、派发下一轮之前是一个断点。
+    // 过了压缩线就在旁边发存档；存档回来了，把切点之前的消息换成存档（原地改）。
+    const loopBreakpoint = async () => {
+      const loopCompaction = this.context.loopCompaction;
+      if (!loopCompaction) return;
+      loopCompaction.atBreakpoint({ kind: 'tool', gateBusy: gateBusyAt(this.context), messages: currentMessagesForNonStreamLoop });
+      await loopCompaction.spliceAt(currentMessagesForNonStreamLoop);
+    };
+    // 这一批的时间戳是这一轮存档的契约点（Chat 原样存进历史，下一句按它接续）。
+    const noteToolBatch = content => {
+      if (content) this.context.loopCompaction?.noteBatch(content);
+      return content;
+    };
 
     do {
       // 检查中止信号并刷新非流式多轮工具循环活性时间戳
@@ -583,7 +636,7 @@ class NonStreamHandler {
         // 执行 Archery 调用
         const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
-            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop);
+            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
             const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
             if (isError) {
@@ -634,8 +687,10 @@ class NonStreamHandler {
           if (archeryStatusSummaryItems.length > 0) {
             visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
           }
-          conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+          conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
+          await loopBreakpoint();
+          if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
           const archeryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
           if (archeryBudgetNotice) {
             conversationHistoryForClient.push(archeryBudgetNotice);
@@ -643,7 +698,7 @@ class NonStreamHandler {
           }
           const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-            fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`),
+            fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`, recursionDepth + 2),
             retries: apiRetries,
             delay: apiRetryDelay,
             debugMode: DEBUG_MODE,
@@ -683,7 +738,7 @@ class NonStreamHandler {
         }
 
         if (normalCalls.length === 0) {
-          conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+          conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
           completed = validUpstreamTurns && archeryErrorContents.length === 0;
           break;
         }
@@ -707,7 +762,7 @@ class NonStreamHandler {
         nonStreamActivityTimer.unref?.();
         let toolResults;
         try {
-          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop);
+          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
         } finally {
           clearInterval(nonStreamActivityTimer);
           touchRequestActivity?.();
@@ -755,7 +810,7 @@ class NonStreamHandler {
         if (toolStatusSummaryItems.length > 0) {
           visibleToolResults.push(`\n[本轮工具调用摘要:]\n${toolStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
         }
-        conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
+        conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
         // RAG 保留原表示，与发给模型的内容块分开。
         if (RAGMemoRefresh) {
@@ -782,6 +837,8 @@ class NonStreamHandler {
         if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, modelResultGroups));
         else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia));
 
+        await loopBreakpoint();
+        if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
         const loopBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
         if (loopBudgetNotice) {
           conversationHistoryForClient.push(loopBudgetNotice);
@@ -789,7 +846,7 @@ class NonStreamHandler {
         }
         const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
         const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-          fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`),
+          fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`, recursionDepth + 2),
           retries: apiRetries,
           delay: apiRetryDelay,
           debugMode: DEBUG_MODE,
@@ -833,7 +890,9 @@ class NonStreamHandler {
       recursionDepth++;
     } while (recursionDepth < maxRecursion && !(abortController && abortController.signal.aborted));
 
-    const finalContentForClient = conversationHistoryForClient.join('');
+    // 静默提示只加在给用户看的正文上，不污染 conversationHistoryForClient，
+    // 否则这条告警会随下一轮请求被当作助手发言送回上游。
+    const finalContentForClient = conversationHistoryForClient.join('') + nonStreamSilenceNotice;
     let finalJsonResponse;
     try {
       finalJsonResponse = nativeTerminalResponse || JSON.parse(aiResponseText);
@@ -844,7 +903,7 @@ class NonStreamHandler {
 
       if (!msg0) {
         finalJsonResponse.choices = [{ message: { content: finalContentForClient } }];
-        finalJsonResponse.choices[0].finish_reason = recursionDepth >= maxRecursion ? 'length' : 'stop';
+        finalJsonResponse.choices[0].finish_reason = recursionDepth >= maxRecursion ? 'tool-limit' : 'stop';
       } else {
         if (!preserveNativeToolTurn) {
           delete msg0.tool_calls;
@@ -858,7 +917,7 @@ class NonStreamHandler {
           removeReasoningFields(choice0);
         }
         if (recursionDepth >= maxRecursion) {
-          choice0.finish_reason = 'length';
+          choice0.finish_reason = 'tool-limit';
         } else if (preserveNativeToolTurn && ['tool_calls', 'function_call'].includes(choice0.finish_reason)) {
           // Keep native tool termination reason intact for downstream tool-calling clients.
         } else if (preserveNativeToolTurn) {
@@ -869,7 +928,7 @@ class NonStreamHandler {
       }
     } catch (e) {
       finalJsonResponse = {
-        choices: [{ index: 0, message: { role: 'assistant', content: finalContentForClient }, finish_reason: recursionDepth >= maxRecursion ? 'length' : 'stop' }]
+        choices: [{ index: 0, message: { role: 'assistant', content: finalContentForClient }, finish_reason: recursionDepth >= maxRecursion ? 'tool-limit' : 'stop' }]
       };
     }
 

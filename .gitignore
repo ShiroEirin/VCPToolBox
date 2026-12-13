@@ -217,6 +217,14 @@ Plugin/ChromeBridge/ChromeScripts
 Plugin/ChromeBridge/managed-extension-stage
 Plugin/ChromeBridge/managed-profile
 Plugin/VCPTimeLine/config.json
+Plugin/DoubaoGen/.doubao_api_cache.json
+Plugin/SunoMusicGen/.suno_api_cache.json
+Plugin/JapaneseHelper/online_cache.json
+Plugin/JapaneseHelper/provider_circuit.json
+Plugin/ProjectAnalyst/file_cache/
+Plugin/Randomness/data/active_decks.json
+Plugin/SkillBridge/**/bin/
+Plugin/SkillBridge/**/obj/
 
 # Agent 插件执行态
 Plugin/AgentAssistant/agent_scores.json
@@ -251,6 +259,7 @@ image/zimagegen/
 
 # MediaRenderer 与 AgnesVideoGen 渲染/生成输出
 image/media-renderer/
+image/tool-call-records/
 file/media-renderer/
 file/agnesvideogen/
 file/mimo-dubbing/
@@ -332,3 +341,7 @@ Plugin/MimoDubbing/presets.json
 
 # MemoryThread persisted requests and raw chunks
 /MemoryThreadArchive/
+
+# ShadowDistributedRouter 运行时设备别名与 IP 映射表（保留 .example 模板）
+Plugin/ShadowDistributedRouter/device-aliases.json
+!Plugin/ShadowDistributedRouter/device-aliases.json.example

@@ -1,5 +1,6 @@
 // modules/chatCompletionHandler.js
 const messageProcessor = require('./messageProcessor.js');
+const { createNodeToolScope } = require('./nodeToolScope');
 const vcpInfoHandler = require('../vcpInfoHandler.js');
 const contextManager = require('./contextManager.js');
 const contextBudget = require('./contextBudget.js');
@@ -9,12 +10,14 @@ const { projectToolBatchForUpstream } = require('./toolResultBatch.js');
 const { resolveNativeVcpTools } = require('./nativeToolDebug.js');
 
 const { createHandoffGate } = require('./vcpLoop/handoffGate.js');
+const { createLoopCompaction, consumeLoopCompactionPrompt, gateBusyAt } = require('./vcpLoop/breakpointCompaction.js');
 const fs = require('fs').promises;
 const path = require('path');
 const http = require('http');
 const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
+const { normalizeChatOptions } = require('./geminiContextImages.js');
 
 // 多模态配置真相源（JSON 优先 + 热更新），用于在请求时动态拉取 MultiModalForceTranslateModels
 let multiModalConfigStore = null;
@@ -444,14 +447,27 @@ function createTimelineTrace(req, res) {
 async function fetchWithRetry(
   url,
   options,
-  { retries = 3, delay = 1000, debugMode = false, onRetry = null, connectionTimeout = 900000, modelFallbackCandidates = null, timelineTrace } = {},
+  { retries = 3, delay = 1000, debugMode = false, onRetry = null, connectionTimeout = 900000, modelFallbackCandidates = null, timelineTrace,
+    noteLoopDispatch = null } = {},
 ) {
   const { default: fetch } = await import('node-fetch');
   const maxAttempts = Math.max(
     Number.isFinite(Number(retries)) && Number(retries) > 0 ? Math.floor(Number(retries)) : 1,
     Array.isArray(modelFallbackCandidates) ? modelFallbackCandidates.length : 0
   );
+  let previousModel;
+  let attemptOptions;
   for (let i = 0; i < maxAttempts; i++) {
+    const model = modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)];
+    if (!attemptOptions || model !== previousModel) {
+      options.signal?.throwIfAborted();
+      // Always branch from the original context when switching fallback models.
+      // Preparation errors are local: do not retry them as network failures.
+      attemptOptions = await normalizeChatOptions(
+        applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode), model
+      );
+      previousModel = model;
+    }
     // 为每次尝试创建独立的中止控制器，用于超时保护
     const attemptController = new AbortController();
     let didTimeout = false;
@@ -480,9 +496,10 @@ async function fetchWithRetry(
     };
 
     try {
-      const attemptOptions = applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode);
       attempt = timelineTrace?.nextAttempt();
       timelineTrace?.emit('upstream_fetch_started', { attempt });
+      // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
+      noteLoopDispatch?.(modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)], attemptOptions.body);
       const response = await fetch(url, {
         ...attemptOptions,
         agent: getFetchAgent, // 注入防御性长连接池
@@ -501,7 +518,15 @@ async function fetchWithRetry(
         timelineTrace.emit('upstream_headers_received', { attempt, status: response.status });
       }
 
-      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
+      // 402 Payment Required：上游余额耗尽（如 MiniMax 的 insufficient balance 1008、
+      // 部分渠道的 quota exceeded）。这类失败换一张候选就能绕过，不进重试码会让默认模型
+      // 余额用光后整条链路直接硬失败。
+      // 但与 400 拒图同理：直连单模型时没有备胎，重试只会得到同样的 402，
+      // 所以要求确实存在可切换的候选，避免无谓重试与错误反馈被拖慢。
+      const balanceExhaustedWithFallback = response.status === 402
+        && Array.isArray(modelFallbackCandidates)
+        && modelFallbackCandidates.length > 1;
+      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429 || balanceExhaustedWithFallback;
       let retryMessage = response.statusText;
 
       // Gemini / NewAPI 偶发特殊空回：上游可能以 401 返回包含 token 的错误文本
@@ -599,7 +624,17 @@ function stripMarkdownCodeFencesForRagRefresh(text) {
 }
 
 // 上游请求的统一出口：流式请求默认请求真实用量，渠道不支持时自动去掉重发。
-const fetchUpstreamWithUsage = withStreamUsage(fetchWithRetry);
+const sendWithStreamUsage = withStreamUsage(fetchWithRetry);
+// 发送层改写了请求体（如加上 stream_options）时才把序列化结果交给断点压缩，没改就用它手里的对象。
+function fetchUpstreamWithUsage(url, options, retryOptions) {
+  const noteLoopDispatch = retryOptions?.noteLoopDispatch;
+  if (!noteLoopDispatch) return sendWithStreamUsage(url, options, retryOptions);
+  return sendWithStreamUsage(url, options, {
+    ...retryOptions,
+    noteLoopDispatch: (attemptModel, sentBody) =>
+      noteLoopDispatch(attemptModel, sentBody === options.body ? undefined : sentBody),
+  });
+}
 
 // 安全解析 RAG metadata：必须是合法 JSON 对象，否则跳过（不抛错污染用户请求）
 function safeParseRagBlockMetadata(rawMetadata, debugMode = false) {
@@ -808,6 +843,12 @@ class ChatCompletionHandler {
     };
 
     let clientIp = normalizeClientIp(req.ip);
+    const header = req.headers?.['x-vcp-node-callback'] ?? req.headers?.['x-aio-vcp-callback'];
+    if (header !== undefined) {
+      delete req.headers['x-vcp-node-callback'];
+      delete req.headers['x-aio-vcp-callback'];
+    }
+    const toolScope = createNodeToolScope(pluginManager, webSocketServer, header);
 
     const id = req.body.requestId || req.body.messageId;
     let originalBody = req.body;
@@ -827,11 +868,18 @@ class ChatCompletionHandler {
     // 请求独享，PluginManager 浅拷贝配置时仍保留此对象引用。
     requestPreprocessorConfig.tavernInteraction = {};
     const isOriginalRequestStreaming = originalBody.stream === true;
-    const responseCacheKey = this.responseReplayCache.buildKey(clientIp, id);
+    const responseCacheKey = this.responseReplayCache.buildKey(toolScope ? `${clientIp}:${toolScope.sourceServerId}` : clientIp, id);
 
     if (responseCacheKey && this.responseReplayCache.replay(responseCacheKey, req, res)) {
       return;
     }
+
+    // 先消费原始顶层系统提示词的压缩指令，再记录客户端历史；展开出的内容不能改变压缩配置。
+    const loopCompactionPrompt = consumeLoopCompactionPrompt(originalBody.messages);
+    const loopCompaction = createLoopCompaction({
+      model: originalBody.model, requestId: id, chat: vcpchatExtensions?.loopCompaction, prompt: loopCompactionPrompt,
+    });
+    loopCompaction?.noteRequestIn(originalBody.messages);
 
     const abortController = new AbortController();
     const handoffGate = createHandoffGate(abortController.signal);
@@ -1013,11 +1061,12 @@ class ChatCompletionHandler {
 
       // --- VCPTavern 优先处理 ---
       // 在任何变量替换之前，首先运行 VCPTavern 来注入预设内容
+      const tavernRoles = require('./context/tavernRoles').createTavernRoles();
       let tavernProcessedMessages = originalBody.messages;
       if (pluginManager.messagePreprocessors.has('VCPTavern')) {
         if (DEBUG_MODE) console.log(`[Server] Calling priority message preprocessor: VCPTavern`);
         try {
-          tavernProcessedMessages = await pluginManager.executeMessagePreprocessor('VCPTavern', originalBody.messages, requestPreprocessorConfig);
+          tavernProcessedMessages = await pluginManager.executeMessagePreprocessor('VCPTavern', originalBody.messages, { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register });
         } catch (pluginError) {
           console.error(`[Server] Error in priority preprocessor VCPTavern:`, pluginError);
         }
@@ -1061,6 +1110,8 @@ class ChatCompletionHandler {
         }
       }
 
+      tavernRoles.resolve(tavernProcessedMessages, originalBody.model);
+      requestPreprocessorConfig.model = originalBody.model;
       // --- 纯文本模型强制翻译多模态 ---
       // 当语义路由 / ModelRedirect 解析后的真实后端模型命中
       // MultiModalForceTranslateModels 列表（不区分大小写、tag 子串匹配）时：
@@ -1088,7 +1139,7 @@ class ChatCompletionHandler {
       // 创建一个包含所有所需依赖的统一上下文
       throwIfRequestAborted();
       const processingContext = {
-        pluginManager,
+        pluginManager: toolScope || pluginManager,
         webSocketServer,
         cachedEmojiLists: this.config.cachedEmojiLists,
         detectors: this.config.detectors,
@@ -1315,6 +1366,8 @@ class ChatCompletionHandler {
 
       // ToolLoop 从这份上下文起步；显示名仅在模型出站投影中剥离。
       originalBody.messages = processedMessages;
+      // 断点压缩：上一句压缩过、历史对得上时，换成上次实际发出的那份（含存档），再接上这一句。
+      loopCompaction?.carryInto(originalBody.messages);
 
       let oneRingResponseMeta = null;
       try {
@@ -1341,7 +1394,15 @@ class ChatCompletionHandler {
       const willStreamResponse = isOriginalRequestStreaming;
       const nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden);
       originalBody = nativeTools.body;
-      const finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+      let finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+      // 断点压缩：新的一句也是断点。过压缩线就和首轮一起发存档；过等待线先等存档拼好再发，消息改了就重建首轮请求。
+      if (await loopCompaction?.atRequestStart({
+        body: finalUpstreamBody, messages: originalBody.messages,
+        upstream: { apiUrl, apiKey, signal: abortController.signal },
+      })) {
+        throwIfRequestAborted();
+        finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+      }
 
       // --- 出站前预算：检查 ---
       const budgetCheck = budgetGuard.check(finalUpstreamBody, 'outbound');
@@ -1382,6 +1443,10 @@ class ChatCompletionHandler {
           signal: abortController.signal,
         },
         {
+          noteLoopDispatch: loopCompaction?.noteSent({
+            round: 1, sentCount: finalUpstreamBody.messages?.length ?? 0, loopCount: originalBody.messages?.length ?? 0,
+            body: finalUpstreamBody,
+          }),
           retries: apiRetries,
           delay: apiRetryDelay,
           debugMode: DEBUG_MODE,
@@ -1499,17 +1564,27 @@ class ChatCompletionHandler {
         if (reqEntry) reqEntry.lastActivityAt = now;
       };
 
+      // 存档复用主循环的上游地址、凭据和停止信号。
+      loopCompaction?.bindUpstream({ apiUrl, apiKey, signal: abortController.signal });
       const context = {
         ...this.config,
         handoffGate,
+        loopCompaction,
         touchRequestActivity,
-        toolExecutor: this.toolExecutor,
+        pluginManager: toolScope || pluginManager,
+        toolExecutor: toolScope ? Object.assign(Object.create(this.toolExecutor), { pluginManager: toolScope }) : this.toolExecutor,
         ownsNativeVcpTools: nativeTools.owned,
         explicitlyHostedNativeFc: nativeTools.explicitlyHosted,
         ToolCallParser,
         abortController,
         originalBody,
         clientIp,
+        sourceServerName: (() => {
+          const rawHeader = req.headers?.['x-vcp-source-server-name'];
+          const rawVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+          if (!rawVal) return null;
+          try { return decodeURIComponent(String(rawVal).trim()) || null; } catch { return String(rawVal).trim() || null; }
+        })(),
         forceShowVCP,
         _refreshRagBlocksIfNeeded,
         fetchWithRetry: fetchUpstreamWithUsage,
@@ -1664,6 +1739,9 @@ class ChatCompletionHandler {
         }
       }
     } finally {
+      // 断点压缩：回复结束（正常、失败、中止都到这里），记日志；交接闸门忙时这一句不算它的。
+      loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });
+      loopCompaction?.noteReplyEnd();
       if (!interactionOutcomeAccepted) interactionCompletion?.fail();
       cleanupClientDisconnectListeners();
       handoffGate.dispose();

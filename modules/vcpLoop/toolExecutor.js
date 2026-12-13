@@ -6,6 +6,7 @@ const { pathToFileURL } = require('url');
 const { cosineSimilarity } = require('../../EmbeddingUtils');
 const { findLastRealUserMessage } = require('../messageProcessor');
 const toolCallRecordStore = require('../toolCallRecordStore');
+const { assertToolArgsWithinLimit } = require('../payloadLimits');
 const { referencesVault } = require('../protectedToolArgs');
 const jevRiverReranker = require('../jevRiverReranker'); // river semantic:N 的级联第二阶段
 const jevToolCallExp = require('../jevToolCallExp');
@@ -215,14 +216,24 @@ class ToolExecutor {
    * 执行单个工具调用
    * @returns {Promise<{success: boolean, content: Array, contentForAI?: Array, error?: string, raw?: any}>}
    */
-  async execute(toolCall, clientIp, contextMessages = []) {
+  async execute(toolCall, clientIp, contextMessages = [], executionMeta = {}) {
     const { name, args, river, vref, archeryNoReply } = toolCall;
+    try {
+      assertToolArgsWithinLimit(args);
+    } catch (error) {
+      return this._createErrorResult(name, error.message);
+    }
     if (referencesVault(args)) return this._createErrorResult(name, 'Tool arguments reference a protected resource.');
     if (toolCall[JEV_PLANNING_ERROR]) {
       return this._createErrorResult(name, toolCall[JEV_PLANNING_ERROR]);
     }
     if (jevToolCallExp.isVirtualToolName(name)) {
       return this._createErrorResult(name, 'JEV 虚拟调用必须先由工具循环展开。');
+    }
+
+    // 在注入对话或写入定时任务之前检查模型调用权限。
+    if (this.pluginManager.getPlugin(name, args)?.agentCallable === false) {
+      return this._createErrorResult(name, `插件 "${name}" 未开放模型调用`);
     }
 
     // === river 上下文注入 ===
@@ -373,6 +384,14 @@ class ToolExecutor {
       }
     }
 
+    // Context injection can enlarge otherwise valid arguments before recording or scheduling.
+    if (river || vref) {
+      try {
+        assertToolArgsWithinLimit(args);
+      } catch (error) {
+        return this._createErrorResult(name, error.message);
+      }
+    }
     const recordHandle = toolCallRecordStore.beginRecord({
       toolName: name,
       args,
@@ -409,7 +428,7 @@ class ToolExecutor {
     }
 
     // 检查插件是否存在
-    if (!this.pluginManager.getPlugin(name)) {
+    if (!this.pluginManager.getPlugin(name, args)) {
       const mismatch = protocolCorrection.buildRoleToolMismatchHint(name, args, { pluginManager: this.pluginManager });
       const message = mismatch.isMismatch
         ? `未找到名为 "${name}" 的插件。${mismatch.hint}`
@@ -427,6 +446,7 @@ class ToolExecutor {
     try {
       if (this.debugMode) console.log(`[ToolExecutor] Calling processToolCall for ${name} with args keys: ${Object.keys(args).join(', ')}`);
       const result = await this.pluginManager.processToolCall(name, args, clientIp, 'post', {
+        ...executionMeta,
         archeryNoReply: !!archeryNoReply,
         toolCallRecordHandle: recordHandle
       });
@@ -453,9 +473,9 @@ class ToolExecutor {
   /**
    * 批量执行工具调用
    */
-  async executeAll(toolCalls, clientIp, contextMessages = []) {
+  async executeAll(toolCalls, clientIp, contextMessages = [], executionMeta = {}) {
     return Promise.all(
-      toolCalls.map(tc => this.execute(tc, clientIp, contextMessages))
+      toolCalls.map(tc => this.execute(tc, clientIp, contextMessages, executionMeta))
     );
   }
 
@@ -646,11 +666,18 @@ class ToolExecutor {
       return this._createErrorResult(name, `无效的 'timely_contact' 时间: '${timelyContact}'。不能设置为过去或当前时间。`);
     }
 
-    if (!this.pluginManager.getPlugin(name)) {
+    if (!this.pluginManager.getPlugin(name, args)) {
       return this._createErrorResult(name, `未找到名为 "${name}" 的插件`);
     }
 
     const scheduledArgs = JSON.parse(JSON.stringify(args || {}));
+    // Keep the destination, never the short-lived chat grant, in a scheduled task.
+    let destination;
+    try {
+      destination = this.pluginManager.resolveToolDestination?.(name, scheduledArgs);
+    } catch (error) {
+      return this._createErrorResult(name, error.message);
+    }
     const requestedAt = this._formatToLocalDateTimeWithOffset(new Date());
 
     const taskId = `task-${targetDate.getTime()}-${crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')}`;
@@ -658,8 +685,9 @@ class ToolExecutor {
       taskId,
       createdAt: requestedAt,
       scheduledLocalTime: this._formatToLocalDateTimeWithOffset(targetDate),
+      ...(destination ? { pinnedServerId: destination.serverId } : {}),
       tool_call: {
-        tool_name: name,
+        tool_name: destination?.name || name,
         arguments: scheduledArgs
       },
       requestor: `ToolExecutor: ${name}`
