@@ -252,9 +252,16 @@ class StreamHandler {
         let invalidOwnedNativeTurn = false;
         let nativeRejection = null;
         const nativeToolFrames = [];
+        let previewOpen = false;
+        const preview = parts => {
+          if (!this.context.ownsNativeVcpTools || !(this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true') || res.destroyed || res.writableEnded || abortController?.signal.aborted) return;
+          previewOpen = !!parts;
+          res.write(`data: ${JSON.stringify({ object: 'chat.completion.chunk', model: originalBody.model, choices: [], vcp_fc_preview: parts })}\n\n`);
+        };
         const MAX_NATIVE_TOOL_BYTES = 4 * 1024 * 1024;
         let nativeToolBytes = 0;
         let nativeToolOverflow = false;
+        let sawErrorPayload = false;
 
         const result = () => {
           const firstSettle = !streamSettled;
@@ -270,6 +277,8 @@ class StreamHandler {
           }
           const hasNativeToolCompletion = nativeToolCallCommitted || ownedNativeTurn !== null;
           return {
+            // 没有收到 finish_reason 和 [DONE] 流就结束了，且不是用户停止、也不是上游报错。
+            endedEarly: !finishReason && !sawDone && !sawErrorPayload && !abortController?.signal.aborted,
             content: collectedContentThisTurn, message, malformedFunctionCall, malformedReason,
             streamAborted, hasPayloadError, sawNativeToolCall: nativeToolCallCommitted,
             ownedNativeTurn, invalidOwnedNativeTurn, nativeRejection,
@@ -289,6 +298,7 @@ class StreamHandler {
           // 断点压缩按每轮的实际用量判断有没有过线。
           this.context.loopCompaction?.noteUsage(parsedData?.usage);
           if (parsedData?.error) {
+            sawErrorPayload = true;
             invalidPayload = true;
             hasPayloadError = true;
           }
@@ -461,6 +471,13 @@ class StreamHandler {
               nativeToolFrames.length = 0;
             } else {
               nativeToolFrames.push(frame);
+              const fc = pending.find(c => (c.index ?? 0) === 0);
+              const parts = fc?.message?.tool_calls ?? fc?.delta?.tool_calls;
+              if (Array.isArray(parts) && parts.length) preview({
+                parts: parts.map((p, i) => ({ index: p?.index ?? (fc.message ? i : undefined),
+                  id: typeof p?.id === 'string' ? p.id : undefined,
+                  name: p?.function?.name, arguments: p?.function?.arguments })), replace: !!fc.message
+              });
             }
           }
           if (immediate.length || !pending.length || transformed.usage) {
@@ -499,6 +516,7 @@ class StreamHandler {
               invalidPayload = invalidOwnedNativeTurn;
               return;
             }
+            previewOpen = false;
             ownedNativeTurn = { calls, normalized };
             if (this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true') {
               res.write(`data: ${JSON.stringify({
@@ -506,6 +524,7 @@ class StreamHandler {
                 model: originalBody.model,
                 choices: [{ index: 0, delta: {
                   tool_calls: calls.map((call, index) => ({ ...call, index })),
+                  vcp_tool_calls_complete: true,
                 }, finish_reason: null }],
               })}\n\n`);
             }
@@ -762,6 +781,7 @@ class StreamHandler {
           writeClientReasoningCloseChunk();
           try {
             commitNativeToolFrames();
+            if (previewOpen) preview(null);
           } catch {
             streamAborted = true;
           }
@@ -1221,13 +1241,21 @@ class StreamHandler {
               })}\n\n`);
             }
             if (!lastTurnSawNativeToolCall) {
+              // 空回复上面已有说明；这里只处理已输出一部分、上游却提前断开的情况。
+              const endedEarly = Boolean(lastAIResponseData?.endedEarly) &&
+                (lastAIResponseData.streamAborted || Boolean(currentAIContentForLoop?.trim()));
               const finalChunkPayload = {
                 id: `chatcmpl-VCP-final-stop-${Date.now()}`,
                 object: 'chat.completion.chunk',
                 created: Math.floor(Date.now() / 1000),
                 model: originalBody.model,
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                ...(endedEarly ? { vcp_incomplete: true } : {}),
+                choices: [{ index: 0, delta: endedEarly ? { content: '\n[上游连接提前结束，回复可能不完整]' } : {}, finish_reason: 'stop' }],
               };
+              if (endedEarly) {
+                console.warn(`[VCP Stream Incomplete] requestId=${id || 'unknown'} 上游未发送结束标记就断开，已提示客户端。`);
+                res.write('\n'); // 收尾上一条可能只到一半的 SSE 行，避免和本帧连成同一事件。
+              }
               res.write(`data: ${JSON.stringify(finalChunkPayload)}\n\n`);
             } else if (!['tool_calls', 'function_call'].includes(lastTurnFinishReason)) {
               const finalToolChunkPayload = {
@@ -1273,7 +1301,10 @@ class StreamHandler {
       // 执行 Archery 调用
       const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
-          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
+          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, {
+            sourceServerName: this.context.sourceServerName,
+            vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
+          });
           const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
           if (isError) {
@@ -1407,7 +1438,10 @@ class StreamHandler {
       loopKeepAliveTimer.unref?.();
       let toolResults;
       try {
-        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
+        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, {
+          sourceServerName: this.context.sourceServerName,
+          vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
+        });
       } catch (toolExecErr) {
         clearInterval(loopKeepAliveTimer);
         throw toolExecErr;
@@ -1469,7 +1503,8 @@ class StreamHandler {
         );
         currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
           lastAiMessage: currentAIContentForLoop,
-          toolResultsText: toolResultsTextForRAG
+          toolResultsText: toolResultsTextForRAG,
+          vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
         }, pluginManager, DEBUG_MODE);
       }
 

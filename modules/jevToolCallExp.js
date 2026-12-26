@@ -10,7 +10,7 @@ const DEFAULT_DECISION_PROMPT_PATH = path.join(__dirname, '..', 'TVStxt', 'JevTo
 const IMAGE_URL_RE = /^(?:https?:\/\/|file:\/\/|data:image\/)/i;
 const FETCHABLE_URL_RE = /^(?:https?:\/\/|file:\/\/)/i;
 const URL_FETCH_ACTION_RE = /打开|读取|查看|访问|看图|截图|快照/i;
-const BILIBILI_RESOURCE_RE = /(?:bilibili\.com\/(?:video(?:\/|\?)|cheese\/play\/)|(?:b23\.(?:tv|ws|wtf)|bili(?:22|33|2233)\.cn)\/|\bBV[0-9A-Za-z]{10}\b|^BV[0-9A-Za-z]+(?:\?p=\d+)?$|^av\d+(?:\?p=\d+)?$|^(?:ss|ep)\d+$)/i;
+const BILIBILI_RESOURCE_RE = /(?:^(?:https?:\/\/)?(?:(?:www|m)\.)?bilibili\.com\/bangumi\/play\/ep\d+\/?(?:[?#][\s\S]*)?$|bilibili\.com\/(?:video(?:\/|\?)|cheese\/play\/)|(?:b23\.(?:tv|ws|wtf)|bili(?:22|33|2233)\.cn)\/|\bBV[0-9A-Za-z]{10}\b|^BV[0-9A-Za-z]+(?:\?p=\d+)?$|^av\d+(?:\?p=\d+)?$|^(?:ss|ep)\d+$)/i;
 const EXPLICIT_SIZE_RE = /\b(\d{3,4})\s*[x×:]\s*(\d{3,4})\b/i;
 const CURRENT_MUSIC_REQUEST_RE = /(?:获取|查看|读取|查询)\s*(?:(?:当前播放|正在播放|播放中|当前)(?:的)?\s*)?(?:(?:音乐|歌曲)(?:的)?(?:内容|详细信息|信息|歌词)|歌词)|\bgetCurrentLyrics\b/i;
 const SPECIAL_ACTION_CONSTRAINTS_RE = /^(?:音乐检索|getCurrentLyrics)$/i;
@@ -468,6 +468,8 @@ class JevToolCallExp {
     }
 
     _toolAliases(toolKey, tool) {
+        // BilibiliFetch 仍由搜索/获取按输入分流；仅凭数字关键词无法判断是否要查投稿。
+        if (toolKey === 'get_up_videos') return [toolKey, ...(tool.aliases || [])];
         return [toolKey, tool.plugin, ...(tool.aliases || [])];
     }
 
@@ -708,6 +710,19 @@ class JevToolCallExp {
             return args;
         }
 
+        if (toolKey === 'get_up_videos') {
+            if (!/^\d+$/.test(main)) throw new Error('B站投稿需要在【】中填写 UP 主的数字 MID。');
+            args.mid = main;
+            for (const value of constraints) {
+                const page = value.match(/^第?\s*(\d+)\s*页$/);
+                const size = value.match(/^每页\s*(\d+)\s*条?$/);
+                if (page && Number(page[1]) >= 1) args.pn = page[1];
+                else if (size && Number(size[1]) >= 1 && Number(size[1]) <= 50) args.ps = size[1];
+                else throw new Error('B站投稿分页格式为 [第2页][每页10条]，页码从 1 开始，每页 1–50 条。');
+            }
+            return args;
+        }
+
         if (toolKey === 'bilibili_fetch') {
             args.url = main;
             this._applyBilibiliConstraints(args, constraints, parsed.outerRaw || parsed.raw);
@@ -865,7 +880,13 @@ class JevToolCallExp {
             args.snapshots = 'all';
         }
 
-        if (wantsPointSnapshots) args.hd_snapshot = 'true';
+        if (wantsPointSnapshots && snapshots.length) {
+            if (/省流量|低清|进度条预览|hd_snapshot\s*[:=：]\s*false/i.test(requested)) {
+                args.hd_snapshot = 'false';
+            } else if (/高清|原图|1080p|精读|小字|hd_snapshot\s*[:=：]\s*true/i.test(requested)) {
+                args.hd_snapshot = 'true';
+            }
+        }
         if (/截图|快照|snapshot/i.test(excludedText)) args.hd_snapshot = 'false';
 
         const defaults = { ...args };

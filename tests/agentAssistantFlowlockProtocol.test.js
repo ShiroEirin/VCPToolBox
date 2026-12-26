@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
     DEFAULT_HEARTBEAT_DELAY_SECONDS,
+    normalizeFlowlockHeartbeatPrompt,
     parseFlowlockDirectives,
     stripProtocolDirectives
 } = require('../Plugin/AgentAssistant/flowlockProtocol.js');
@@ -229,4 +230,51 @@ test('未闭合 VCP 结果块保护到回复结尾以适配流式截断', () => 
 
     assert.equal(parsed.action, 'continue');
     assert.equal(parsed.isFlowlockProtocol, false);
+});
+
+test('normalizeFlowlockHeartbeatPrompt 对齐前端补齐系统提示前缀且不重复添加', () => {
+    assert.equal(
+        normalizeFlowlockHeartbeatPrompt('检查第一阶段结果并继续。'),
+        '[系统提示:] 检查第一阶段结果并继续。'
+    );
+    assert.equal(
+        normalizeFlowlockHeartbeatPrompt('  [系统提示:]心流锁仍在运行  '),
+        '[系统提示:]心流锁仍在运行'
+    );
+    assert.equal(
+        normalizeFlowlockHeartbeatPrompt('   '),
+        '[系统提示:]'
+    );
+    assert.equal(
+        normalizeFlowlockHeartbeatPrompt(null),
+        '[系统提示:]'
+    );
+});
+
+// 一次非流式请求内连续执行多轮工具时，返回的是各轮拼接后的全文；最后一轮单独传入。
+test('工具结果返回前写下的放弃和停止标记失效', () => {
+    for (const marker of ['[[Flowlock::Fail]]', '[[TaskFailed]]', '[[Flowlock::Stop]]']) {
+        const finalTurn = '\n更正：工具结果已送达，继续处理。';
+        const parsed = parseFlowlockDirectives(`没有收到工具返回，无法确认。\n${marker}${finalTurn}`, finalTurn);
+        assert.equal(parsed.action, 'continue');
+        assert.equal(parsed.staleTerminal, true);
+        assert.match(parsed.report, /更正：工具结果已送达/);
+    }
+});
+
+test('最后一轮写下的放弃标记照常生效', () => {
+    const finalTurn = '\n工具报错，无法完成。\n[[Flowlock::Fail]]';
+    const parsed = parseFlowlockDirectives(`查询。${finalTurn}`, finalTurn);
+    assert.equal(parsed.action, 'fail');
+    assert.equal(parsed.staleTerminal, false);
+});
+
+test('完成标记不受影响：写在更早的一轮仍视为完成', () => {
+    const parsed = parseFlowlockDirectives('已完成。\n[[Flowlock::Complete]]\n补充一句。', '\n补充一句。');
+    assert.equal(parsed.action, 'complete');
+    assert.equal(parsed.staleTerminal, false);
+});
+
+test('未提供最后一轮时按全文判断', () => {
+    assert.equal(parseFlowlockDirectives('无法完成。\n[[Flowlock::Fail]]').action, 'fail');
 });

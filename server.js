@@ -904,6 +904,17 @@ app.use(specialModelRouter);
 
 
 
+// Optional third-party model extension. Native providers do not depend on it.
+function resolveVmpModelExtension() {
+    try {
+        const service = pluginManager.getServiceModule("VMP");
+        const extension = service?.getModelExtension?.();
+        if (!extension || typeof extension.extendCatalog !== "function" ||
+            typeof extension.bindExtension !== "function") return null;
+        return extension;
+    } catch { return null; }
+}
+
 app.get('/v1/models', async (req, res) => {
     const { default: fetch } = await import('node-fetch');
     const appendSemanticRouterModels = (modelsData) => {
@@ -963,6 +974,39 @@ app.get('/v1/models', async (req, res) => {
 
                 modelsData = appendSemanticRouterModels(modelsData);
 
+                // Only append to a successful, complete native catalog.
+                // Never route the native upstream request through an extension.
+                let vmpExtended = false;
+                const extension = resolveVmpModelExtension();
+                if (extension && apiResponse.status === 200 &&
+                    !apiResponse.redirected && Array.isArray(modelsData?.data) &&
+                    modelsData.has_more !== true && !modelsData.next &&
+                    !apiResponse.headers.get("link") && !res.destroyed) {
+                    const controller = new AbortController();
+                    const cancel = () => controller.abort();
+                    req.once("aborted", cancel);
+                    res.once("close", cancel);
+                    try {
+                        const extended = await extension.extendCatalog(
+                            modelsData, req, controller.signal
+                        );
+                        if (controller.signal.aborted || res.destroyed) return;
+                        if (extended !== modelsData && Array.isArray(extended?.data) &&
+                            extended.data.length > modelsData.data.length &&
+                            modelsData.data.every((item, i) => extended.data[i] === item) &&
+                            resolveVmpModelExtension() === extension) {
+                            modelsData = extended;
+                            vmpExtended = true;
+                        }
+                    } catch {
+                        if (controller.signal.aborted || res.destroyed) return;
+                        // Provider errors leave the original directory available.
+                    } finally {
+                        req.removeListener("aborted", cancel);
+                        res.removeListener("close", cancel);
+                    }
+                }
+
                 // 设置响应头
                 res.status(apiResponse.status);
                 apiResponse.headers.forEach((value, name) => {
@@ -972,6 +1016,11 @@ app.get('/v1/models', async (req, res) => {
                 });
 
                 // 发送修改后的响应
+                if (vmpExtended) {
+                    res.setHeader("Cache-Control", "private, no-store");
+                    res.removeHeader("ETag");
+                    res.removeHeader("Last-Modified");
+                }
                 res.json(modelsData);
                 return;
             } catch (parseError) {
@@ -1207,6 +1256,7 @@ app.post('/v1/interrupt', (req, res) => {
 
 
 const chatCompletionHandler = new ChatCompletionHandler({
+    resolveVmpModelExtension,
     apiUrl,
     apiKey,
     modelRedirectHandler,
@@ -1454,9 +1504,6 @@ async function initialize() {
     // 所有插件运行时、服务路由和静态任务就绪后再启动清单监听，
     // 避免启动阶段的文件写入触发多余重载。
     pluginManager.startPluginWatcher();
-
-    // 初始化通用任务调度器
-    taskScheduler.initialize(pluginManager, webSocketServer, DEBUG_MODE);
 }
 
 // Store the server instance globally so it can be accessed by gracefulShutdown
@@ -1545,7 +1592,13 @@ async function startServer() {
         const code = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : 'INVALID_CONFIGURATION';
         console.warn(`[Server] HumanTool listener disabled (${code}); main service will continue.`);
     }
-    server = app.listen(port, () => {
+    server = app.listen(port, (error) => {
+        // Express 5 会把监听失败（如端口被占用）传给本回调。未监听成功的实例不能继续初始化，
+        // 否则会作为残留进程持有向量库和文件监听。
+        if (error) {
+            console.error(`[Server] 无法监听端口 ${port}（${error.code || error.message}），本实例退出。`);
+            process.exit(1);
+        }
         console.log(`中间层服务器正在监听端口 ${port}`);
 
 
@@ -1587,6 +1640,10 @@ async function startServer() {
 
         // 初始化 FileFetcherServer
         FileFetcherServer.initialize(webSocketServer);
+
+        // 初始化通用任务调度器。启动时会立即补跑过期任务，必须等 WebSocket 服务就绪，
+        // 否则执行结果的通知既发不出去，也进不了离线补发缓存。
+        taskScheduler.initialize(pluginManager, webSocketServer, DEBUG_MODE);
 
         if (DEBUG_MODE) console.log('[Server] WebSocketServer, PluginManager, and FileFetcherServer have been interconnected.');
     });

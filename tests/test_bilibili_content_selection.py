@@ -1,5 +1,6 @@
 """Bilibili content-selection contracts; run with unittest discovery."""
 from contextlib import ExitStack
+import base64
 import importlib.util
 import io
 import json
@@ -46,8 +47,8 @@ class ContentSelectionTests(unittest.TestCase):
                 raise AssertionError(f'Unexpected network request: {url}')
 
             stack.enter_context(patch.object(bili.requests, 'get', side_effect=get))
-            stack.enter_context(patch.object(bili, 'fetch_hd_snapshot', return_value=str(image_path)))
-            stack.enter_context(patch.object(bili, 'get_accessible_url', return_value='https://fixture.invalid/snapshot.jpg'))
+            stack.enter_context(patch.object(bili, 'get_video_stream_url', return_value=('fixture', 4, 4)))
+            stack.enter_context(patch.object(bili, 'sample_stream_frames', return_value=[(30, image_path)]))
             sources = {
                 'subs': ('process_bilibili_url', 'subtitle-payload'),
                 'pbp': ('fetch_pbp', 'energy-payload'),
@@ -78,20 +79,88 @@ class ContentSelectionTests(unittest.TestCase):
     def test_direct_tool_requests_fetch_only_selected_content(self):
         lean = dict(subs=False, pbp=False, danmaku=False, comments=False)
         cases = [
-            ({}, {**lean, 'subs': True, 'pbp': True}),
+            ({}, {**lean, 'subs': True, 'pbp': True, 'images': 1}),
+            ({'snapshots': 'none'}, {**lean, 'subs': True, 'pbp': True}),
             ({'snapshots': '30', 'hd_snapshot': 'true'}, {**lean, 'images': 1}),
             ({'snapshots': [30]}, {**lean, 'images': 1}),
-            ({'snapshots': ' , '}, {**lean, 'subs': True, 'pbp': True}),
+            ({'snapshots': ' , '}, {**lean, 'subs': True, 'pbp': True, 'images': 1}),
             ({'snapshots': '30', 'need_subs': ' true ', 'need_pbp': True},
              {**lean, 'subs': True, 'pbp': True, 'images': 1}),
             ({'snapshots': '30', 'comment_num': '5', 'danmaku_num': '10'},
              {**lean, 'comments': True, 'danmaku': True, 'images': 1}),
-            ({'need_subs': ' false ', 'need_pbp': '0'}, lean),
-            ({'need_subs': False, 'need_pbp': False, 'comment_num': 1}, {**lean, 'comments': True})
+            ({'need_subs': ' false ', 'need_pbp': '0'}, {**lean, 'images': 1}),
+            ({'need_subs': False, 'need_pbp': False, 'comment_num': 1}, {**lean, 'comments': True, 'images': 1})
         ]
         for request, expected in cases:
             with self.subTest(request=request):
                 self.check_selection(request, expected)
+
+    def test_point_preview_keeps_original_and_explicit_quality_choices(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(patch.dict(bili.os.environ, {'PROJECT_BASE_PATH': root}))
+            stream = Mock(return_value=('fixture', 1920, 1080))
+            sheet = Path(root) / 'sheet.jpg'
+            Image.new('RGB', (480, 270), 'blue').save(sheet)
+
+            def extract(url, ts, path, headers, **kwargs):
+                Image.new('RGB', (1920, 1080), 'red').save(path, quality=95)
+                return path
+
+            stack.enter_context(patch.multiple(
+                bili, build_bilibili_cookie=lambda: '', get_video_stream_url=stream,
+                fetch_video_info=lambda *args: {'aid': 12, 'cid': 34, 'title': 'Fixture'},
+                fetch_videoshot=lambda *args: {'image': ['fixture']}, extract_stream_frame=extract,
+                slice_videoshot=lambda *args: [(10, sheet)]))
+
+            def point(**options):
+                text, image = bili.handle_single_request({'url': BVID, 'snapshots': '11', **options})['content']
+                return text['text'], base64.b64decode(image['image_url']['url'].split(',', 1)[1])
+
+            self.assertEqual(point(hd_snapshot='false')[1], sheet.read_bytes())
+            stream.assert_not_called()
+            text, preview = point()
+            original, = (Path(root) / 'image' / 'bilibili' / BVID).glob('*.jpg')
+            self.assertIn(f'/images/bilibili/{BVID}/{original.name}', text)
+            with Image.open(io.BytesIO(preview)) as inline, Image.open(original) as source:
+                self.assertEqual(inline.size, (960, 540))
+                self.assertEqual(source.size, (1920, 1080))
+            self.assertEqual(point(hd_snapshot=True)[1], original.read_bytes())
+            stream.return_value = (None, 0, 0)
+            with patch.object(bili.time, 'sleep'):
+                text, fallback = point()
+            self.assertEqual(fallback, sheet.read_bytes())
+            self.assertIn('10s 480x270', text)
+
+    def test_portrait_hd_selection_uses_display_orientation(self):
+        videos = [{'width': w, 'height': h, 'baseUrl': str(w)}
+                  for w, h in [(480, 854), (1080, 1920), (2160, 3840)]]
+        with patch.object(bili, 'getWbiKeys', return_value=('', '')), \
+             patch.object(bili.requests, 'get', return_value=response({'code': 0, 'data': {'dash': {'video': videos}}})):
+            self.assertEqual(bili.get_video_stream_url(BVID, '34', {}, 'hd'), ('1080', 1080, 1920))
+
+    def test_snapshot_paths_follow_the_images_sent_to_the_model(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(patch.dict(bili.os.environ, {'PROJECT_BASE_PATH': root}))
+            folder = Path(root) / 'image' / 'bilibili' / BVID
+            folder.mkdir(parents=True)
+            frames = [(9.5, folder / 'first #1.jpg'), (20, folder / 'missing.jpg'),
+                      (31, folder / 'last.jpg'), (42, folder / 'extra.jpg')]
+            for i, color in [(0, 'blue'), (2, 'red'), (3, 'green')]:
+                Image.new('RGB', (64, 36), color).save(frames[i][1])
+            stack.enter_context(patch.multiple(
+                bili, build_bilibili_cookie=lambda: '', fetch_videoshot=lambda *args: {},
+                fetch_video_info=lambda *args: {'aid': 12, 'cid': 34, 'title': 'Fixture'},
+                build_visual_bundle=lambda *args, **kwargs: {'mode': 'points', 'frames': frames}))
+            parts = bili.handle_single_request({'url': BVID, 'snapshots': '10,20,30,40'},
+                                               image_offset=8)['content']
+            text = parts[0]['text']
+            first = f'/images/bilibili/{BVID}/first%20%231.jpg'
+            last = f'/images/bilibili/{BVID}/last.jpg'
+            self.assertLess(text.index(first), text.index(last))
+            self.assertEqual(text.count('/images/bilibili/'), 2)
+            self.assertNotIn(root, text)
+            self.assertEqual([base64.b64decode(part['image_url']['url'].split(',', 1)[1])
+                              for part in parts[1:]], [frames[i][1].read_bytes() for i in (0, 2)])
 
     def test_python_api_uses_same_snapshot_defaults_and_explicit_overrides(self):
         lean = dict(subs=False, pbp=False, danmaku=False, comments=False, images=1)

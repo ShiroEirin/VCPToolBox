@@ -32,6 +32,7 @@ import {
   newsApi,
   newApiMonitorApi,
   scheduleApi,
+  timeGrainApi,
 } from "@/api";
 
 // ─── 通用工具 / Composables ───────────────────────────────────────────
@@ -48,6 +49,7 @@ export type {
   NewApiMonitorQuery,
 } from "@/api/newapi-monitor";
 export type { Schedule } from "@/api/schedule";
+export type { OverviewResponse as TimeGrainOverview, AgentOverviewItem as TimeGrainAgentSummary } from "@/api/timeGrain";
 export type { NewsItem } from "@/types/api.news";
 export type {
   SystemResources,
@@ -115,6 +117,15 @@ export const cardSdk = {
   schedule: {
     getSchedules: scheduleApi.getSchedules,
     // 不暴露 createSchedule / deleteSchedule
+  },
+
+  /** TimeGrain 1.0 · 岁月有痕 家人状态总览（只读） */
+  timeGrain: {
+    getOverview: timeGrainApi.getOverview,
+  },
+  /** 旧版兼容别名 */
+  agentSoulV8: {
+    getOverview: timeGrainApi.getOverview,
   },
 
   /** 通用前端工具（轮询、请求封装、日志、URL 净化） */

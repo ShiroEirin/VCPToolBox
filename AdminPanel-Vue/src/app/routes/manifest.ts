@@ -29,6 +29,7 @@ export type AppRouteId =
   | "agent-timeline-manager"
   | "claw-mail-manager"
   | "agent-emotion-manager"
+  | "time-grain-manager"
   | "forum-assistant-config"
   | "agent-scores"
   | "toolbox-manager"
@@ -59,6 +60,8 @@ export interface AppRouteMeta {
   title: string;
   icon?: string;
   requiresAuth: boolean;
+  requiresPlugin?: string | readonly string[];
+  aliases?: readonly string[];
   navGroup?: AppRouteGroup;
   showInSidebar: boolean;
 }
@@ -208,6 +211,18 @@ export const APP_ROUTE_MANIFEST: readonly AppRouteMeta[] = [
     title: "Agent 信箱",
     icon: "mark_email_unread",
     requiresAuth: true,
+    navGroup: "agentContent",
+    showInSidebar: true,
+  },
+  {
+    id: "time-grain-manager",
+    routeName: "TimeGrainManager",
+    path: "/time-grain-manager",
+    aliases: ["/agent-soul-manager"],
+    title: "TimeGrain · 岁月有痕",
+    icon: "auto_stories",
+    requiresAuth: true,
+    requiresPlugin: ["TimeGrain", "AgentSoul"],
     navGroup: "agentContent",
     showInSidebar: true,
   },
@@ -532,13 +547,25 @@ export function getAppRouteTitle(routeId: AppRouteId): string {
   return getAppRouteMetaById(routeId).title;
 }
 
-export function buildSidebarNavItems(): AppNavItem[] {
+export function buildSidebarNavItems(options?: {
+  enabledPluginNames?: ReadonlySet<string>;
+  pluginsLoaded?: boolean;
+}): AppNavItem[] {
   const items: AppNavItem[] = [];
+  const enabledPluginNames = options?.enabledPluginNames;
+  const pluginsLoaded = options?.pluginsLoaded ?? false;
   let lastGroup: AppRouteGroup | undefined;
 
   for (const route of APP_ROUTE_MANIFEST) {
     if (!route.showInSidebar || !route.navGroup) {
       continue;
+    }
+
+    if (route.requiresPlugin) {
+      const reqList = Array.isArray(route.requiresPlugin) ? route.requiresPlugin : [route.requiresPlugin];
+      if (!pluginsLoaded || !reqList.some((p) => enabledPluginNames?.has(p))) {
+        continue;
+      }
     }
 
     if (route.navGroup !== lastGroup) {

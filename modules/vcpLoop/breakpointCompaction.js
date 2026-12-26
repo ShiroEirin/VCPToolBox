@@ -9,6 +9,22 @@ const { createHash, randomUUID } = require('node:crypto');
 const { estimateBodyTokens, isRealUserMessage, promptTokensFromUsage } = require('../contextBudget');
 const { CHECKPOINT_PROMPT, validateCheckpoint, continuationMessage } = require('./breakpointCompactionPrompt');
 
+const { Agent } = require('undici');
+
+// 仅供断点压缩复用，不修改全局 Dispatcher。
+// 响应头等待和 SSE 读取共用 sendCheckpoint 的单次总时限，避免默认 300 秒提前截断。
+const checkpointDispatcher = new Agent({
+    headersTimeout: 0,
+    bodyTimeout: 0,
+    connect: { timeout: 15_000 },
+});
+
+// 只保留异常类型和机器错误码，不记录原始异常消息、请求正文、URL 或凭据。
+function checkpointErrorTag(value) {
+    return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)
+        ? value : null;
+}
+
 const CHAT_CHECKPOINT = '[系统提示:][VCHAT上下文智能压缩块]';
 const CHECKPOINT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const warned = new Set();
@@ -383,12 +399,14 @@ async function sendCheckpoint(upstream, body, { timeoutMs, idleMs = timeoutMs },
         armIdle();
     };
     armIdle();
-    const fail = result => ({ result, chars: progress.chars, firstByteMs: progress.firstByteMs });
+    let phase = 'await_headers';
+    const fail = result => ({ result, phase, chars: progress.chars, firstByteMs: progress.firstByteMs });
 
     try {
         signal.throwIfAborted();
         const response = await fetchCheckpoint(upstream.apiUrl + '/v1/chat/completions', {
             method: 'POST',
+            dispatcher: checkpointDispatcher,
             headers: {
                 'Content-Type': 'application/json',
                 Authorization: 'Bearer ' + upstream.apiKey,
@@ -399,14 +417,21 @@ async function sendCheckpoint(upstream, body, { timeoutMs, idleMs = timeoutMs },
         if (!response.ok) {
             await response.body?.cancel().catch(() => {});
             signal.throwIfAborted();
+            phase = 'http_status';
             return fail('http_' + response.status);
         }
 
+        phase = 'read_stream';
         const output = await readCheckpointStream(response.body, progress);
         signal.throwIfAborted();
-        return { ...output, result: checkpointResult(output), chars: progress.chars, firstByteMs: progress.firstByteMs };
-    } catch {
-        return fail(!timeout.signal.aborted ? 'network' : progress.stalled ? 'stalled' : 'timeout');
+        return { ...output, phase: 'validate', result: checkpointResult(output), chars: progress.chars, firstByteMs: progress.firstByteMs };
+    } catch (error) {
+        return {
+            ...fail(!timeout.signal.aborted ? 'network' : progress.stalled ? 'stalled' : 'timeout'),
+            errorName: checkpointErrorTag(error?.name),
+            errorCode: checkpointErrorTag(error?.cause?.code ?? error?.code),
+            causeName: checkpointErrorTag(error?.cause?.name),
+        };
     } finally {
         clearTimeout(timer);
         clearTimeout(idle);
@@ -517,7 +542,8 @@ function cutAtAnchor(messages, anchor) {
     return textAfter ? { reason: 'anchor_inline' } : { work, B: at + 1 };
 }
 
-function createLoopCompaction({ env = process.env, model = null, requestId, chat = null, prompt = null,
+// checkpointAppendix：附在每份成功存档后面的原文（例如话题主工作的首页，见 projectHome.js），压缩后不丢。
+function createLoopCompaction({ env = process.env, model = null, requestId, chat = null, prompt = null, checkpointAppendix = '',
     write = line => writeLine(line, env), now = Date.now, fetch: fetchCheckpoint = globalThis.fetch } = {}) {
     const config = parseConfig(env, chat, prompt);
     if (config.mode === 'off') return null;
@@ -570,14 +596,29 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
         let output = { result: 'aborted' };
         const attemptResults = [];
         const attemptChars = [];
+        const attemptDetails = [];
         for (let index = 0; index < 2; index++) {
+            const attemptStartedAt = now();
             output = await sendCheckpoint(target, serialized, config, fetchCheckpoint, now);
             attemptResults.push(output.result);
             attemptChars.push(output.chars ?? 0);
+            attemptDetails.push({
+                attempt: index + 1,
+                result: output.result,
+                phase: output.phase,
+                elapsedMs: now() - attemptStartedAt,
+                timeoutMs: config.timeoutMs,
+                idleMs: config.idleMs,
+                ...(output.errorName ? { errorName: output.errorName } : {}),
+                ...(output.errorCode ? { errorCode: output.errorCode } : {}),
+                ...(output.causeName ? { causeName: output.causeName } : {}),
+            });
             if (output.result === 'success' || !retryable(output.result)) break;
         }
         const elapsedMs = now() - startedAt;
-        const { result, content, usage } = output;
+        const { result, usage } = output;
+        const content = result === 'success' && checkpointAppendix && typeof output.content === 'string'
+            ? `${output.content.trimEnd()}\n\n${checkpointAppendix}` : output.content;
         const { prompt, cached, completion } = usageFields(usage);
         const success = result === 'success';
         let saved = false;
@@ -608,7 +649,7 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
 
         if (!success) failures++;
         emit('checkpoint', {
-            k, B, model: observedModel, upstreamModel: body.model ?? null, elapsedMs, result, attemptResults, attemptChars,
+            k, B, model: observedModel, upstreamModel: body.model ?? null, elapsedMs, result, attemptResults, attemptChars, attemptDetails,
             firstByteMs: output.firstByteMs ?? null, saved,
             prompt, cached, completion,
             reasoning: tokens(usage?.completion_tokens_details?.reasoning_tokens)
@@ -879,7 +920,7 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
         },
         // 新的一句也是断点：发首轮之前按用量判断。过压缩线就和首轮一起发存档（同一份请求加一句指令，命中缓存）；
         // 过等待线就先等存档回来、拼好再发。有现成的存档直接拼，不用等。返回 true 表示 messages 改了，调用方要重建首轮请求。
-        async atRequestStart({ body, messages, upstream: target = null }) {
+        async atRequestStart({ body, messages, upstream: target = null, onWait }) {
             if (!splices || !Array.isArray(messages) || !body) return false;
             if (target) upstream = target;
             const heads = leadingSystems(messages).map(fingerprint);
@@ -889,6 +930,7 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
             let changed = false;
             if (pending && used >= W) {
                 const startedAt = now();
+                onWait?.();
                 await untilStopped(pending);
                 emit('wait', { k: 0, used, H, W, waitedMs: now() - startedAt, ready: ready !== null });
             }
@@ -910,6 +952,7 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
             launch(0, messages.length, { body, loopCount: messages.length }, messages.length, anchorAt(0, messages, messages.length));
             if (used >= W) {
                 const startedAt = now();
+                onWait?.();
                 await untilStopped(pending);
                 emit('wait', { k: 0, used, H, W, waitedMs: now() - startedAt, ready: ready !== null });
                 if (ready && applySplice(messages, 0, used)) changed = true;

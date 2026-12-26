@@ -1,6 +1,7 @@
 'use strict';
 
 const DEFAULT_HEARTBEAT_DELAY_SECONDS = 2;
+const FLOWLOCK_SYSTEM_PROMPT_PREFIX = '[系统提示:]';
 
 const PROTECTED_REGION_MARKERS = [
     {
@@ -145,13 +146,22 @@ function stripProtocolDirectives(text) {
         .trim();
 }
 
-function parseFlowlockDirectives(text) {
+/**
+ * @param {string} text 本次请求返回的全文。请求内连续执行多轮工具时，这是各轮回答拼接后的结果。
+ * @param {string} [finalTurn] 最后一轮回答。放弃和停止只认其中的标记：更早写下的，模型在拿到工具结果后
+ *   已继续执行，不再有效。未提供时按全文判断。
+ */
+function parseFlowlockDirectives(text, finalTurn) {
     const source = String(text || '');
     const protocolSource = maskProtectedProtocolRegions(source);
     const isFlowlockProtocol = FLOWLOCK_PATTERNS.any.test(protocolSource);
     const complete = FLOWLOCK_PATTERNS.complete.test(protocolSource) || FLOWLOCK_PATTERNS.legacyComplete.test(protocolSource);
-    const fail = FLOWLOCK_PATTERNS.fail.test(protocolSource) || FLOWLOCK_PATTERNS.legacyFail.test(protocolSource);
-    const stop = FLOWLOCK_PATTERNS.stop.test(protocolSource);
+    const requestsExit = value => FLOWLOCK_PATTERNS.fail.test(value) || FLOWLOCK_PATTERNS.legacyFail.test(value)
+        || FLOWLOCK_PATTERNS.stop.test(value);
+    const exitSource = typeof finalTurn === 'string' ? maskProtectedProtocolRegions(finalTurn) : protocolSource;
+    const fail = FLOWLOCK_PATTERNS.fail.test(exitSource) || FLOWLOCK_PATTERNS.legacyFail.test(exitSource);
+    const stop = FLOWLOCK_PATTERNS.stop.test(exitSource);
+    const staleTerminal = !complete && !requestsExit(exitSource) && requestsExit(protocolSource);
     const start = FLOWLOCK_PATTERNS.start.test(protocolSource);
 
     let action = 'continue';
@@ -175,6 +185,7 @@ function parseFlowlockDirectives(text) {
         stop,
         complete,
         fail,
+        staleTerminal,
         nextHeartbeatSeconds: flowlockDelay ?? legacyDelay ?? DEFAULT_HEARTBEAT_DELAY_SECONDS,
         hasExplicitHeartbeat: flowlockDelay !== null || legacyDelay !== null,
         nextPrompt: getLastPromptMatch(protocolSource),
@@ -182,9 +193,23 @@ function parseFlowlockDirectives(text) {
     };
 }
 
+/**
+ * 规范化心跳提示词。若内容已经以 [系统提示:] 开头则保持不变，
+ * 否则补充前缀，避免后端将 Flowlock 心跳识别为普通 user 发言。
+ */
+function normalizeFlowlockHeartbeatPrompt(prompt) {
+    const normalized = typeof prompt === 'string' ? prompt.trim() : '';
+    if (/^\[系统提示:\]/.test(normalized)) {
+        return normalized;
+    }
+    return `${FLOWLOCK_SYSTEM_PROMPT_PREFIX}${normalized ? ` ${normalized}` : ''}`;
+}
+
 module.exports = {
     DEFAULT_HEARTBEAT_DELAY_SECONDS,
+    FLOWLOCK_SYSTEM_PROMPT_PREFIX,
     maskProtectedProtocolRegions,
+    normalizeFlowlockHeartbeatPrompt,
     parseFlowlockDirectives,
     stripProtocolDirectives
 };
