@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { getInjectedCombinedText } = require('./helpers/injected-view');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -69,7 +70,8 @@ test('reunion mood recovery, milestones, family pulse, event hooks, and injectio
     Object.defineProperty(msgs, '__oneRingMeta', { value: { agentName: '慈珩', conversationId: 't_v8' }, enumerable: false });
 
     const out = await plugin.processMessages(msgs);
-    const injected = out[0].content;
+    const injected = getInjectedCombinedText(out);
+    assert.match(out[0].content, /【记录速查】/, 'static tool hint stays cached in system prefix');
     assert.match(injected, /歌单诞生纪念日/);
     assert.match(injected, /瑶序：刚记了一篇新日记《VMP 原生插件总结》/);
     assert.match(injected, /【记录速查】/);
@@ -97,7 +99,7 @@ test('metabolism auto-promotes supported trials, queues duplicate facts and stal
   const now = Date.UTC(2026, 11, 20, 12, 0, 0);
   const store = openSoulDb(':memory:', { clock: () => now });
   try {
-    const exp = store.addExperience({ agentId: '慈珩', scene: 'casual', guidance: '累了先听不列清单', now });
+    const exp = store.addExperience({ agentId: '慈珩', scene: 'casual', guidance: '累了先听不列清单', now: now - 25 * HOUR_MS });
     store.db.prepare('UPDATE experiences SET support_count = 2 WHERE id = ?').run(exp.id);
 
     const staleInt = store.addInterest({ agentId: '慈珩', topic: '旧手工笔记', now: now - 40 * 24 * HOUR_MS }).interest;
@@ -353,12 +355,13 @@ test('slot literals inside facts and affects are sanitized without triggering in
       { role: 'user', content: '帮我查一下 SQLite 数据库报错' }
     ], {});
 
+    const combined = getInjectedCombinedText(out);
     assert.match(out[0].content, /【记录速查】/);
-    assert.doesNotMatch(out[0].content, /【相处底线】|情绪收在心底/);
-    assert.match(out[0].content, /｛｛AgentSoul｝｝/);
-    assert.match(out[0].content, /｛｛AgentSoul::成员名｝｝/);
-    assert.match(out[0].content, /［［AgentSoul::慈珩］］/);
-    assert.doesNotMatch(out[0].content, /\{\{AgentSoul/);
+    assert.doesNotMatch(combined, /【相处底线】|情绪收在心底/);
+    assert.match(combined, /｛｛AgentSoul｝｝/);
+    assert.match(combined, /｛｛AgentSoul::成员名｝｝/);
+    assert.match(combined, /［［AgentSoul::慈珩］］/);
+    assert.doesNotMatch(combined, /\{\{AgentSoul/);
 
     // Direct injectContext recursion guard must remain active
     const blocked = injectContext(
@@ -441,22 +444,25 @@ test('QL-01/02/05: experience corroboration respects cooldown and promotion neve
     assert.equal(e2.status, 'trial');
     assert.equal(e2.support_count, 2);
 
-    // Metabolism auto-promotes to active without inflating support_count
-    const report = runMetabolism(store, '慈珩', { now: t0 + 3 * HOUR_MS, autoApplyLowRisk: true });
+    // Metabolism auto-promotes to active after >= 24h observation window without inflating support_count
+    const earlyReport = runMetabolism(store, '慈珩', { now: t0 + 3 * HOUR_MS, autoApplyLowRisk: true });
+    assert.equal(earlyReport.autoApplied.some((a) => a.kind === 'promote_experience' && a.id === e1.id), false);
+
+    const report = runMetabolism(store, '慈珩', { now: t0 + 25 * HOUR_MS, autoApplyLowRisk: true });
     assert.ok(report.autoApplied.some((a) => a.kind === 'promote_experience' && a.id === e1.id));
     const afterAuto = store.listExperiences('慈珩', { statuses: ['active'] })[0];
     assert.equal(afterAuto.status, 'active');
     assert.equal(afterAuto.support_count, 2);
 
     // Repeated manual promote stays idempotent at support_count === 2
-    const p1 = store.promoteExperience('慈珩', e1.id, '人工复核', t0 + 4 * HOUR_MS);
-    const p2 = store.promoteExperience('慈珩', e1.id, '再次点击', t0 + 5 * HOUR_MS);
+    const p1 = store.promoteExperience('慈珩', e1.id, '人工复核', t0 + 26 * HOUR_MS);
+    const p2 = store.promoteExperience('慈珩', e1.id, '再次点击', t0 + 27 * HOUR_MS);
     assert.equal(p1.support_count, 2);
     assert.equal(p2.support_count, 2);
 
     // Retired experience cannot be revived by ordinary promote
-    store.retireExperience('慈珩', e1.id, '不再适用', t0 + 6 * HOUR_MS);
-    assert.equal(store.promoteExperience('慈珩', e1.id, '误点', t0 + 7 * HOUR_MS), null);
+    store.retireExperience('慈珩', e1.id, '不再适用', t0 + 28 * HOUR_MS);
+    assert.equal(store.promoteExperience('慈珩', e1.id, '误点', t0 + 29 * HOUR_MS), null);
   } finally {
     store.close();
   }
@@ -903,7 +909,7 @@ test('AgentAssistant wrapped triggers and inter-agent messages never consume use
       { role: 'user', content: '[Tips:这是一条来自AgentAssistant通讯中心 AgentSoul 的联络，你可以直接正常回复而无需通过调用AA插件的方式进行回复]\n\n[LeisureTrigger] 现在是属于你自己的时间。' }
     ];
     const out1 = await plugin.processMessages(wrappedLeisure);
-    assert.doesNotMatch(out1[0].content, /下次真人见面时记得问休息好了没/);
+    assert.doesNotMatch(getInjectedCombinedText(out1), /下次真人见面时记得问休息好了没/);
     assert.equal(store.ensureMeta('慈珩').turn_count, 0);
     assert.equal(store.ensureMeta('慈珩').last_user_at, 0);
     assert.equal(store.listPendingPills('慈珩').length, 1);
@@ -914,7 +920,7 @@ test('AgentAssistant wrapped triggers and inter-agent messages never consume use
       { role: 'user', content: '[Tips:这是一条来自AgentAssistant通讯中心 Nova 的联络，你可以直接正常回复而无需通过调用AA插件的方式进行回复]\n\n请帮忙写一段短评。' }
     ];
     const out2 = await plugin.processMessages(wrappedPeer);
-    assert.doesNotMatch(out2[0].content, /下次真人见面时记得问休息好了没/);
+    assert.doesNotMatch(getInjectedCombinedText(out2), /下次真人见面时记得问休息好了没/);
     assert.equal(store.ensureMeta('慈珩').turn_count, 0);
     assert.equal(store.listPendingPills('慈珩').length, 1);
 
@@ -924,7 +930,7 @@ test('AgentAssistant wrapped triggers and inter-agent messages never consume use
       { role: 'user', content: '我回来啦，刚忙完' }
     ];
     const out3 = await plugin.processMessages(realHuman);
-    assert.match(out3[0].content, /下次真人见面时记得问休息好了没/);
+    assert.match(getInjectedCombinedText(out3), /下次真人见面时记得问休息好了没/);
     assert.equal(store.ensureMeta('慈珩').turn_count, 1);
     assert.equal(store.listPendingPills('慈珩').length, 0);
 

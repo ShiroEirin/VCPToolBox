@@ -1,7 +1,15 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { findSlots } = require('./inject');
-const { inspectQueryCleanup } = require('./cognition-view');
+const { inspectQueryCleanup, TRUSTED_SEGMENT_MARK } = require('./cognition-view');
+
+const TRUSTED_TRAY_SYMBOL = Symbol.for('vcp.memoryThinkingTray.trusted');
+const TIMEGRAIN_SYNTHETIC_SYMBOL = Symbol.for('vcp.timegrain.synthetic');
+
+const PREPROCESSOR_CARRIER_PREFIX_RE = /^\s*\[系统提示:\](?:\r?\n|\[OneRing通知:|【岁月有痕|$)/;
+const TRAY_MESSAGE_HEADER_RE = /^\s*\[系统提示:\]\r?\n/;
+const CLOSED_RAG_BLOCK_RE = /<!--\s*VCP_RAG_BLOCK_START\b[\s\S]*?<!--\s*VCP_RAG_BLOCK_END\s*-->/;
 
 const TRIGGER_PREFIXES = Object.freeze([
   '[HeartbeatTrigger]',
@@ -45,33 +53,106 @@ function getTextContent(content) {
   return '';
 }
 
-function collectSystemText(messages) {
-  if (!Array.isArray(messages)) return '';
-  return messages
-    .filter((m) => m?.role === 'system')
-    .map((m) => getTextContent(m.content))
-    .join('\n');
+function collectSystemSegments(messages, options = {}) {
+  if (!Array.isArray(messages)) return [];
+  const isExtraTrusted = typeof options?.isTrustedDiaryMessage === 'function'
+    ? options.isTrustedDiaryMessage
+    : null;
+  const segments = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || typeof m !== 'object') continue;
+    const isSystem = m.role === 'system';
+    const isTrustedExtra = !isSystem && Boolean(isExtraTrusted && isExtraTrusted(m) === true);
+    if (!isSystem && !isTrustedExtra) continue;
+    const text = getTextContent(m.content);
+    if (typeof text === 'string' && text.length > 0) {
+      const seg = {
+        messageIndex: i,
+        role: String(m.role || 'system'),
+        source: isSystem ? 'system' : 'trusted_extra',
+        text
+      };
+      if (isTrustedExtra) {
+        Object.defineProperty(seg, TRUSTED_SEGMENT_MARK, {
+          value: true,
+          enumerable: false
+        });
+      }
+      segments.push(seg);
+    }
+  }
+  return segments;
 }
 
-function getLastUserText(messages) {
+function collectSystemText(messages) {
+  return collectSystemSegments(messages).map((s) => s.text).join('\n');
+}
+
+function normalizeSentHash(hash) {
+  if (typeof hash !== 'string') return '';
+  const trimmed = hash.trim().toLowerCase();
+  const normalized = trimmed.startsWith('sha256:') ? trimmed.slice(7) : trimmed;
+  return /^[a-f0-9]{64}$/.test(normalized) ? normalized : '';
+}
+
+function buildClientSentHashSet(requestConfig = {}) {
+  const set = new Set();
+  const bindings = requestConfig?.vcpchatExtensions?.messageTimestampBindings;
+  if (!Array.isArray(bindings)) return set;
+  for (const b of bindings) {
+    const h = normalizeSentHash(b?.sentMessageHash);
+    if (h) set.add(h);
+  }
+  return set;
+}
+
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function matchesClientSentHash(rawText, clientHashSet) {
+  if (!clientHashSet || clientHashSet.size === 0) return false;
+  const text = typeof rawText === 'string' ? rawText : '';
+  if (clientHashSet.has(sha256Text(text))) return true;
+  const trimmedEnd = text.trimEnd();
+  if (trimmedEnd !== text && clientHashSet.has(sha256Text(trimmedEnd))) return true;
+  return false;
+}
+
+function isPreprocessorCarrierUserMessage(msg, clientHashSet = null) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg[TRUSTED_TRAY_SYMBOL] === true || msg[TIMEGRAIN_SYNTHETIC_SYMBOL] === true) return true;
+  if (msg.role !== 'user') return false;
+  const txt = getTextContent(msg.content);
+  if (!PREPROCESSOR_CARRIER_PREFIX_RE.test(txt)) return false;
+  if (clientHashSet && clientHashSet.size > 0 && matchesClientSentHash(txt, clientHashSet)) return false;
+  return true;
+}
+
+function getLastUserText(messages, options = {}) {
   if (!Array.isArray(messages)) return '';
+  const clientHashSet = options?.clientHashSet || null;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'user') {
-      return getTextContent(messages[i].content);
-    }
+    const msg = messages[i];
+    if (msg?.role !== 'user') continue;
+    if (isPreprocessorCarrierUserMessage(msg, clientHashSet)) continue;
+    return getTextContent(msg.content);
   }
   return '';
 }
 
-function inspectTurnTail(messages) {
+function inspectTurnTail(messages, options = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
-    return { lastUserText: '', isToolContinuation: false };
+    return { lastUserText: '', isToolContinuation: false, realUserIndex: -1 };
   }
+  const clientHashSet = options?.clientHashSet || null;
   let sawPostUserStep = false;
   let sawAnyNonSystem = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg?.role || msg.role === 'system') continue;
+    if (isPreprocessorCarrierUserMessage(msg, clientHashSet)) continue;
     sawAnyNonSystem = true;
     if (msg.role !== 'user') {
       sawPostUserStep = true;
@@ -82,11 +163,12 @@ function inspectTurnTail(messages) {
       sawPostUserStep = true;
       continue;
     }
-    return { lastUserText: txt, isToolContinuation: sawPostUserStep };
+    return { lastUserText: txt, isToolContinuation: sawPostUserStep, realUserIndex: i };
   }
   return {
-    lastUserText: getLastUserText(messages),
-    isToolContinuation: sawAnyNonSystem
+    lastUserText: '',
+    isToolContinuation: sawAnyNonSystem,
+    realUserIndex: -1
   };
 }
 
@@ -207,7 +289,8 @@ function resolveRequestIdentity(messages, requestConfig = {}) {
     conversationIdSource = 'unknown';
   }
 
-  const { lastUserText, isToolContinuation } = inspectTurnTail(messages);
+  const clientHashSet = buildClientSentHashSet(requestConfig);
+  const { lastUserText, isToolContinuation, realUserIndex } = inspectTurnTail(messages, { clientHashSet });
   const trimmedUser = lastUserText.trim();
   const unwrappedUser = stripHostWrapperPrefixes(trimmedUser);
   const queryCleanup = inspectQueryCleanup(unwrappedUser || trimmedUser);
@@ -231,6 +314,25 @@ function resolveRequestIdentity(messages, requestConfig = {}) {
     requestConfig?.isCron === true ||
     requestConfig?.internalTask === true;
 
+  const explicitTrustedFn = typeof requestConfig?.isTrustedDiaryMessage === 'function'
+    ? requestConfig.isTrustedDiaryMessage
+    : null;
+  const isTrustedDiaryMessage = (msg) => {
+    if (!msg || typeof msg !== 'object') return false;
+    if (explicitTrustedFn && explicitTrustedFn(msg) === true) return true;
+    if (msg[TRUSTED_TRAY_SYMBOL] === true) return true;
+    if (isGroup || msg.role !== 'user' || clientHashSet.size === 0) return false;
+    const rawText = getTextContent(msg.content);
+    if (!TRAY_MESSAGE_HEADER_RE.test(rawText)) return false;
+    if (!CLOSED_RAG_BLOCK_RE.test(rawText)) return false;
+    if (matchesClientSentHash(rawText, clientHashSet)) return false;
+    return true;
+  };
+
+  const systemSegments = collectSystemSegments(messages, {
+    isTrustedDiaryMessage
+  });
+
   return {
     agentName,
     identitySource,
@@ -242,20 +344,29 @@ function resolveRequestIdentity(messages, requestConfig = {}) {
     isToolContinuation,
     isProactiveTrigger,
     isRealUserDirect: Boolean(agentName && !isGroup && !isBackground && trimmedUser.length > 0),
+    realUserIndex,
     lastUserText,
     unwrappedUserText: unwrappedUser,
     searchQuery: queryCleanup.searchQuery,
     queryCleanup,
-    systemText: collectSystemText(messages)
+    systemSegments,
+    systemText: systemSegments.map((s) => s.text).join('\n')
   };
 }
 
 module.exports = {
   TRIGGER_PREFIXES,
+  TRUSTED_TRAY_SYMBOL,
+  TIMEGRAIN_SYNTHETIC_SYMBOL,
   stripHostWrapperPrefixes,
   cleanName,
   getTextContent,
+  buildClientSentHashSet,
+  matchesClientSentHash,
+  isPreprocessorCarrierUserMessage,
+  collectSystemSegments,
   collectSystemText,
   getLastUserText,
+  inspectTurnTail,
   resolveRequestIdentity
 };

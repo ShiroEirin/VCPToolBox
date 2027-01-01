@@ -4,6 +4,7 @@ const contextBudget = require('../contextBudget.js');
 const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
+const { serializeRefreshParts } = require('../ragRefreshPolicy');
 const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
 const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
@@ -327,7 +328,8 @@ class NonStreamHandler {
       ? `\n\n⚠️ 本轮上游曾 ${firstReadResult.silenceSeconds} 秒无任何返回，可能响应缓慢或中途卡顿。如后续仍无内容，建议改用流式输出。\n`
       : '';
     let lastSuccessfulAttemptModel = firstAiAPIResponse?.ok ? (firstAiAPIResponse?.vcpAttemptModel || null) : null;
-    const noteUpstreamUsage = (responseText, isInitial = false, responseObj = null) => {
+    const noteUpstreamUsage = (responseText, requestKind, responseObj = null) => {
+      const isInitial = requestKind === 'initial';
       const attemptModel = responseObj?.vcpAttemptModel ?? (isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
       if (responseObj?.ok && responseObj?.vcpAttemptModel) {
         lastSuccessfulAttemptModel = responseObj.vcpAttemptModel;
@@ -336,10 +338,11 @@ class NonStreamHandler {
         const usage = JSON.parse(responseText)?.usage;
         if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
         budgetGuard?.noteUsage(usage, attemptModel);
-        this.context.loopCompaction?.noteUsage(usage); // 断点压缩按每轮的实际用量判断有没有过线
+        // 协议纠偏没有登记新的 noteSent，保留正式请求的 usage 或本地估算。
+        if (requestKind !== 'recovery') this.context.loopCompaction?.noteUsage(usage);
       } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
     };
-    noteUpstreamUsage(aiResponseText, true, firstAiAPIResponse);
+    noteUpstreamUsage(aiResponseText, 'initial', firstAiAPIResponse);
 
     /**
      * 工具循环每次再发上游之前的预算检查。超预算时先压缩本轮之前的工具结果，
@@ -510,7 +513,7 @@ class NonStreamHandler {
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
-          noteUpstreamUsage(retryText, false, retryReadResult.response);
+          noteUpstreamUsage(retryText, 'recovery', retryReadResult.response);
           const retryParsedResponse = extractedResponse(retryText);
           currentParsedResponse = retryParsedResponse;
           const retryMessage = retryParsedResponse.message;
@@ -607,7 +610,7 @@ class NonStreamHandler {
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
-          noteUpstreamUsage(retryText, false, retryReadResult.response);
+          noteUpstreamUsage(retryText, 'recovery', retryReadResult.response);
           const retryParsedResponse = extractedResponse(retryText);
           currentParsedResponse = retryParsedResponse;
           const retryMessage = retryParsedResponse.message;
@@ -644,6 +647,7 @@ class NonStreamHandler {
         const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
             const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop, {
+            callerSignal: abortController?.signal,
               sourceServerName: this.context.sourceServerName,
               vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
             });
@@ -720,7 +724,7 @@ class NonStreamHandler {
           if (recursionAiResponse.ok) {
             validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
             const recursionText = recursionReadResult.text;
-            noteUpstreamUsage(recursionText, false, recursionAiResponse);
+            noteUpstreamUsage(recursionText, 'loop', recursionAiResponse);
             const recursionParsedResponse = extractedResponse(recursionText);
             currentParsedResponse = recursionParsedResponse;
             const recursionMessage = recursionParsedResponse.message;
@@ -773,6 +777,7 @@ class NonStreamHandler {
         let toolResults;
         try {
           toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, {
+            callerSignal: abortController?.signal,
             sourceServerName: this.context.sourceServerName,
             vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
           });
@@ -792,11 +797,15 @@ class NonStreamHandler {
 
         // VCP 信息展示 - 批量包裹为单个 USER 角色
         const toolStatusSummaryItems = [...archeryStatusSummaryItems];
+        const refreshResults = RAGMemoRefresh ? [] : null;
         for (let i = 0; i < normalCalls.length; i++) {
           const toolCall = normalCalls[i];
           const result = toolResults[i];
           const forceThisOne = !shouldShowVCP && toolCall.markHistory;
           const isError = !result?.success || (result?.raw && this.context.isToolResultError(result.raw));
+          if (refreshResults && !isError && (this.context.ragRefreshTools?.has(toolCall.name) ?? true) && result.content?.length) {
+            refreshResults.push(result.content);
+          }
           const rawObject = result?.raw && typeof result.raw === 'object' ? result.raw : null;
           const errorText = isError ? [
             result?.error,
@@ -826,12 +835,8 @@ class NonStreamHandler {
         conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
         // RAG 保留原表示，与发给模型的内容块分开。
-        if (RAGMemoRefresh) {
-          const toolResultsTextForRAG = JSON.stringify([
-            ...toolResults.flatMap(result => result.content), ...archeryErrorContents
-          ], (k, v) =>
-            (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
-          );
+        if (refreshResults?.length) {
+          const toolResultsTextForRAG = serializeRefreshParts(refreshResults.flat());
           currentMessagesForNonStreamLoop = await _refreshRagBlocksIfNeeded(currentMessagesForNonStreamLoop, {
             lastAiMessage: currentAIContentForLoop,
             toolResultsText: toolResultsTextForRAG,
@@ -873,7 +878,7 @@ class NonStreamHandler {
 
         validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
         const recursionText = recursionReadResult.text;
-        noteUpstreamUsage(recursionText, false, recursionAiResponse);
+        noteUpstreamUsage(recursionText, 'loop', recursionAiResponse);
         const recursionParsedResponse = extractedResponse(recursionText);
         currentParsedResponse = recursionParsedResponse;
         const recursionMessage = recursionParsedResponse.message;

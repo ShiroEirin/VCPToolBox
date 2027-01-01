@@ -5,6 +5,7 @@ const contextBudget = require('../contextBudget.js');
 const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
+const { serializeRefreshParts } = require('../ragRefreshPolicy');
 const { buildInputAudit } = require('../inputAudit');
 const { NATIVE_CALL_ID, collectStreamToolCalls, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
@@ -203,7 +204,7 @@ class StreamHandler {
     };
 
     // 辅助函数：处理 AI 响应流 (优化版：直通转发 + 后台解析 + chunk 空闲超时保护)
-    const readAIResponseStream = async (aiResponse, isInitialCall) => {
+    const readAIResponseStream = async (aiResponse, requestKind) => {
       let auditSent = false;
       if (!res.writableEnded && !res.destroyed) {
         try {
@@ -252,6 +253,38 @@ class StreamHandler {
         let invalidOwnedNativeTurn = false;
         let nativeRejection = null;
         const nativeToolFrames = [];
+        // Client-owned FC is committed only after upstream validation. Keep
+        // standalone usage (including its input audit) behind that same turn's
+        // terminal choice. Internal usage observation remains immediate.
+        const deferredUsageFrames = [];
+        const MAX_DEFERRED_USAGE_BYTES = 256 * 1024;
+        let deferredUsageBytes = 0;
+        let usagePassthrough = false;
+        const flushDeferredUsage = () => {
+          const frames = deferredUsageFrames.splice(0);
+          deferredUsageBytes = 0;
+          for (const frame of frames) {
+            if (res.destroyed || res.writableEnded || abortController?.signal.aborted) return;
+            res.write(frame);
+          }
+        };
+        const deferClientUsage = payload => {
+          if (this.context.ownsNativeVcpTools || !nativeToolFrames.length ||
+              usagePassthrough || invalidPayload || payload?.error ||
+              !payload?.usage || typeof payload.usage !== 'object') return false;
+          const frame = 'data: ' + JSON.stringify(payload) + '\n\n';
+          const size = Buffer.byteLength(frame);
+          // Bound temporary retention without dropping accounting or rejecting FC.
+          if (deferredUsageBytes + size > MAX_DEFERRED_USAGE_BYTES ||
+              deferredUsageFrames.length >= 64) {
+            usagePassthrough = true;
+            flushDeferredUsage();
+            return false;
+          }
+          deferredUsageFrames.push(frame);
+          deferredUsageBytes += size;
+          return true;
+        };
         let previewOpen = false;
         const preview = parts => {
           if (!this.context.ownsNativeVcpTools || !(this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true') || res.destroyed || res.writableEnded || abortController?.signal.aborted) return;
@@ -266,6 +299,11 @@ class StreamHandler {
         const result = () => {
           const firstSettle = !streamSettled;
           streamSettled = true;
+          // Rejected or interrupted turns never transfer pending FC to the
+          // client. Preserve already observed usage where delivery is possible.
+          if (!nativeToolCallCommitted && deferredUsageFrames.length) {
+            try { flushDeferredUsage(); } catch { streamAborted = true; }
+          }
           if (toolTailTimer) clearTimeout(toolTailTimer);
           if (firstSettle && !streamAborted && !sawNativeToolCall && collectedContentThisTurn.trim().length === 0) {
             console.warn(
@@ -281,6 +319,8 @@ class StreamHandler {
             endedEarly: !finishReason && !sawDone && !sawErrorPayload && !abortController?.signal.aborted,
             content: collectedContentThisTurn, message, malformedFunctionCall, malformedReason,
             streamAborted, hasPayloadError, sawNativeToolCall: nativeToolCallCommitted,
+            flushNativeUsage: nativeToolCallCommitted && deferredUsageFrames.length
+              ? flushDeferredUsage : undefined,
             ownedNativeTurn, invalidOwnedNativeTurn, nativeRejection,
             finishReason, nativeFinishReason,
             completed: !streamAborted && !invalidPayload && aiResponse.ok && (
@@ -292,11 +332,11 @@ class StreamHandler {
         };
         const observePayload = (parsedData) => {
           // 首个上游调用的 usage 就是「最终上下文」快照那份请求体的真实计数。
-          if (isInitialCall && parsedData?.usage) finalContextStore.recordUpstreamUsage(id, parsedData.usage);
+          if (requestKind === 'initial' && parsedData?.usage) finalContextStore.recordUpstreamUsage(id, parsedData.usage);
           // 每一轮的真实用量都用来校准下一轮的预算估算。
           if (parsedData?.usage) budgetGuard?.noteUsage(parsedData.usage, aiResponse?.vcpAttemptModel);
-          // 断点压缩按每轮的实际用量判断有没有过线。
-          this.context.loopCompaction?.noteUsage(parsedData?.usage);
+          // 纠偏请求未登记 noteSent，不能把它的用量结算到当前正式快照。
+          if (requestKind !== 'recovery') this.context.loopCompaction?.noteUsage(parsedData?.usage);
           if (parsedData?.error) {
             sawErrorPayload = true;
             invalidPayload = true;
@@ -421,6 +461,14 @@ class StreamHandler {
               } catch { /* 保留原始用量和正文 */ }
             }
           }
+          // A later usage must never overtake an already queued one, even
+          // when accompanied by visible content or an upstream error.
+          if (deferredUsageFrames.length && transformed?.usage &&
+              (invalidPayload || transformed.error || !nativeToolFrames.length ||
+               (transformed.choices != null && !Array.isArray(transformed.choices)))) {
+            flushDeferredUsage();
+          }
+          if (transformed?.choices == null && deferClientUsage(transformed)) return;
           if (!Array.isArray(transformed?.choices) || !sawNativeToolCall) {
             res.write(`data: ${JSON.stringify(transformed)}\n`);
             return;
@@ -481,7 +529,22 @@ class StreamHandler {
             }
           }
           if (immediate.length || !pending.length || transformed.usage) {
-            res.write(`data: ${JSON.stringify({ ...transformed, choices: immediate })}\n`);
+            const visible = { ...transformed, choices: immediate };
+            if (!immediate.length && deferClientUsage(visible)) return;
+            if (immediate.length && deferredUsageFrames.length && visible.usage) {
+              // Only accounting moves; never replay the visible delta or
+              // duplicate unrelated extension fields in a statistics frame.
+              const { id, object, created, model, system_fingerprint,
+                usage, vcp_input_audit } = visible;
+              if (deferClientUsage({ id, object, created, model, system_fingerprint,
+                  choices: [], usage, vcp_input_audit })) {
+                delete visible.usage;
+                delete visible.vcp_input_audit;
+              } else if (deferredUsageFrames.length) {
+                flushDeferredUsage();
+              }
+            }
+            res.write(`data: ${JSON.stringify(visible)}\n`);
           }
         };
 
@@ -802,6 +865,9 @@ class StreamHandler {
             resolve(result());
             return;
           }
+          if (deferredUsageFrames.length) {
+            try { flushDeferredUsage(); } catch { streamAborted = true; }
+          }
           console.error('Error reading AI response stream:', streamError);
           if (!res.writableEnded) {
             try {
@@ -895,8 +961,8 @@ class StreamHandler {
     };
 
     // Semantic recovery is per upstream turn, separate from transport retries and tool execution.
-    const processAIResponseStreamHelper = async (aiResponse, isInitialCall) => {
-      let data = await readAIResponseStream(aiResponse, isInitialCall);
+    const processAIResponseStreamHelper = async (aiResponse, requestKind) => {
+      let data = await readAIResponseStream(aiResponse, requestKind);
       if (data.streamAborted) return { ...data, content: '', completed: false };
 
       if (!data.malformedFunctionCall) return data;
@@ -953,7 +1019,7 @@ class StreamHandler {
           await streamUpstreamErrorAndEnd(res, response, originalBody.model, 'Malformed FC Recovery');
           return { ...data, content: '', completed: false };
         }
-        data = await readAIResponseStream(response, false);
+        data = await readAIResponseStream(response, 'recovery');
         if (data.streamAborted) return { ...data, content: '', completed: false };
         if (!data.malformedFunctionCall) return data;
         const acceptedRecovery = acceptMalformedToolTurn(data);
@@ -975,7 +1041,7 @@ class StreamHandler {
 
     // --- 初始 AI 调用 ---
     if (DEBUG_MODE) console.log('[VCP Stream Loop] Processing initial AI call.');
-    let initialAIResponseData = await processAIResponseStreamHelper(firstAiAPIResponse, true);
+    let initialAIResponseData = await processAIResponseStreamHelper(firstAiAPIResponse, 'initial');
     let lastAIResponseData = initialAIResponseData;
     let lastTurnSawNativeToolCall = Boolean(initialAIResponseData.sawNativeToolCall);
     let lastTurnFinishReason = initialAIResponseData.finishReason || null;
@@ -1074,7 +1140,7 @@ class StreamHandler {
           completed = false;
           break;
         }
-        const retryAIResponseData = await processAIResponseStreamHelper(retryAiResponse, false);
+        const retryAIResponseData = await processAIResponseStreamHelper(retryAiResponse, 'recovery');
         lastAIResponseData = retryAIResponseData;
         lastTurnSawNativeToolCall = Boolean(retryAIResponseData.sawNativeToolCall);
         lastTurnFinishReason = retryAIResponseData.finishReason || null;
@@ -1181,7 +1247,7 @@ class StreamHandler {
             completed = false;
             break;
           }
-          const retryAIResponseData = await processAIResponseStreamHelper(retryAiResponse, false);
+          const retryAIResponseData = await processAIResponseStreamHelper(retryAiResponse, 'recovery');
           lastAIResponseData = retryAIResponseData;
           lastTurnSawNativeToolCall = Boolean(retryAIResponseData.sawNativeToolCall);
           lastTurnFinishReason = retryAIResponseData.finishReason || null;
@@ -1267,6 +1333,8 @@ class StreamHandler {
               };
               res.write(`data: ${JSON.stringify(finalToolChunkPayload)}\n\n`);
             }
+            // The outer loop may have synthesized the native terminal above.
+            lastAIResponseData.flushNativeUsage?.();
             res.write('data: [DONE]\n\n', () => res.end());
           } catch (writeError) {
             console.error('[VCP Stream Loop] Failed to write final chunk:', writeError.message);
@@ -1302,6 +1370,7 @@ class StreamHandler {
       const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
           const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, {
+            callerSignal: abortController?.signal,
             sourceServerName: this.context.sourceServerName,
             vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
           });
@@ -1380,7 +1449,7 @@ class StreamHandler {
         );
 
         if (nextAiAPIResponse.ok) {
-          let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, false);
+          let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, 'loop');
           lastAIResponseData = nextAIResponseData;
           lastTurnSawNativeToolCall = Boolean(nextAIResponseData.sawNativeToolCall);
           lastTurnFinishReason = nextAIResponseData.finishReason || null;
@@ -1439,6 +1508,7 @@ class StreamHandler {
       let toolResults;
       try {
         toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, {
+            callerSignal: abortController?.signal,
           sourceServerName: this.context.sourceServerName,
           vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
         });
@@ -1459,11 +1529,15 @@ class StreamHandler {
 
       // VCP 信息展示 - 批量包裹为单个 USER 角色
       const toolStatusSummaryItems = [...archeryStatusSummaryItems];
+      const refreshResults = RAGMemoRefresh ? [] : null;
       for (let i = 0; i < normalCalls.length; i++) {
         const toolCall = normalCalls[i];
         const result = toolResults[i];
         const forceThisOne = !shouldShowVCP && toolCall.markHistory;
         const isError = !result?.success || (result?.raw && this.context.isToolResultError(result.raw));
+        if (refreshResults && !isError && (this.context.ragRefreshTools?.has(toolCall.name) ?? true) && result.content?.length) {
+          refreshResults.push(result.content);
+        }
         const rawObject = result?.raw && typeof result.raw === 'object' ? result.raw : null;
         const errorText = isError ? [
           result?.error,
@@ -1495,12 +1569,8 @@ class StreamHandler {
       }
 
       // RAG 保留原表示，与发给模型的内容块分开。
-      if (RAGMemoRefresh) {
-        const toolResultsTextForRAG = JSON.stringify([
-          ...toolResults.flatMap(result => result.content), ...archeryErrorContents
-        ], (k, v) =>
-          (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
-        );
+      if (refreshResults?.length) {
+        const toolResultsTextForRAG = serializeRefreshParts(refreshResults.flat());
         currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
           lastAiMessage: currentAIContentForLoop,
           toolResultsText: toolResultsTextForRAG,
@@ -1563,7 +1633,7 @@ class StreamHandler {
         break;
       }
 
-      let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, false);
+      let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, 'loop');
       lastAIResponseData = nextAIResponseData;
       lastTurnSawNativeToolCall = Boolean(nextAIResponseData.sawNativeToolCall);
       lastTurnFinishReason = nextAIResponseData.finishReason || null;
@@ -1616,6 +1686,7 @@ class StreamHandler {
           object: 'chat.completion.chunk',
           choices: [{ index: 0, delta: {}, finish_reason: 'tool-limit' }],
         })}\n\n`);
+        lastAIResponseData.flushNativeUsage?.();
         res.write('data: [DONE]\n\n', () => {
           try { res.end(); } catch (e) { }
         });

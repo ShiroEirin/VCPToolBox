@@ -26,12 +26,11 @@ async function bindHostProviderRequest({
     req,
     requestedModel,
     extensionSelection,
-    agentDelegation,
-    occurrence,
     semanticModelRouter,
     modelRedirectHandler,
     ordinaryFetch,
     signal,
+    onProgress,
     throwIfRequestAborted
 }) {
     const registry = config.providerRegistry;
@@ -43,8 +42,7 @@ async function bindHostProviderRequest({
         typeof resolveContext !== 'function' ||
         typeof throwIfRequestAborted !== 'function' ||
         typeof signal?.throwIfAborted !== 'function' ||
-        typeof ordinaryFetch !== 'function' ||
-        agentDelegation || occurrence) {
+        typeof ordinaryFetch !== 'function') {
         fail('PROVIDER_ACCESS_DENIED',
             'No authorized application context is available.');
     }
@@ -187,6 +185,7 @@ async function bindHostProviderRequest({
             hostContext,
             ordinaryFetch,
             signal,
+            onProgress,
             beforeGenerate: () => {
                 if (released) {
                     fail('PROVIDER_REQUEST_CLOSED',

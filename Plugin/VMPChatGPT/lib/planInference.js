@@ -157,9 +157,9 @@ function createInferenceCollector({ collectReasoning = false } = {}) {
 
         // Unknown output items, native tool calls and failed or incomplete
         // responses are handled by the strict text protocol collector.
-        text.push(event);
-        if (event.type === 'response.output_text.delta' && event.delta) {
-            pending.push(event.delta);
+        const appended = text.push(event);
+        if (event.type === 'response.output_text.delta' && appended) {
+            pending.push(appended);
         }
     }
 
@@ -224,7 +224,11 @@ async function* streamPlanText(accessToken, request, signal, options) {
         const upstream = streamResponseBytes(accessToken, request, signal, options);
         for await (const bytes of upstream) {
             signal.throwIfAborted();
+            options?.onBytes?.();
             parser.push(bytes);
+            // The terminal frame is in. Release the HTTP connection instead
+            // of waiting for a proxy or server to close it.
+            if (parser.completed) break;
             const reasoningDelta = collector.drainReasoning();
             if (reasoningDelta) {
                 yield Object.freeze({ type: 'reasoning', text: reasoningDelta });

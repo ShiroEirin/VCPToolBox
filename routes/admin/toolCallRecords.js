@@ -61,6 +61,7 @@ module.exports = function() {
                 callerSignature: req.query.callerSignature || req.query.caller || req.query.maid || req.query.valet,
                 callerType: req.query.callerType || req.query.caller_type,
                 status: req.query.status,
+                outcomeCode: req.query.outcomeCode ?? req.query.outcome_code,
                 success: req.query.success,
                 from: req.query.from || req.query.startFrom,
                 to: req.query.to || req.query.endTo,
@@ -80,7 +81,9 @@ module.exports = function() {
     router.get('/tool-call-records/:id', (req, res) => {
         try {
             toolCallRecordStore.initialize();
-            const record = toolCallRecordStore.getRecordById(req.params.id, { includeDistributedTarget: true });
+            const record = req.query.view === 'summary'
+                ? toolCallRecordStore.getCardById(req.params.id)
+                : toolCallRecordStore.getRecordById(req.params.id, { includeDistributedTarget: true });
             if (!record) {
                 return res.status(404).json({ status: 'error', error: 'Record not found.' });
             }

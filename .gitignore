@@ -213,6 +213,8 @@ Plugin/VCPTavern/access_logs.json
 Plugin/VCPTimeLine/timeline_summaries.json
 Plugin/OneRing/memo/
 VCPAsyncResults/
+/Workflows/
+/VCPWorkflowRuns/
 file/document/AgentTask/
 Plugin/UrlFetch/browser-profiles
 Plugin/ChromeBridge/ChromeScripts
@@ -318,7 +320,16 @@ rust-vexus-lite/target/
 rust-vexus-lite/crates/vcp-tdb-index/target/
 Plugin/DailyNoteSearcher/src/target/
 Plugin/CodeSearcher/src/target/
+Plugin/CodeSearcher/CodeSearcher
+Plugin/CodeSearcher/CodeSearcher-*linux*
+Plugin/CodeSearcher/CodeSearcher-*apple*
+Plugin/DailyNoteSearcher/DailyNoteSearcher
+Plugin/DailyNoteSearcher/DailyNoteSearcher-*linux*
+Plugin/DailyNoteSearcher/DailyNoteSearcher-*apple*
 Plugin/PaperReader/paperreader-rs/target/
+Plugin/PaperReader/bin/paperreader-cli
+Plugin/PaperReader/bin/paperreader-cli-*linux*
+Plugin/PaperReader/bin/paperreader-cli-*apple*
 AdminPanel-Vue/dist
 
 
@@ -347,3 +358,6 @@ Plugin/MimoDubbing/presets.json
 # ShadowDistributedRouter 运行时设备别名与 IP 映射表（保留 .example 模板）
 Plugin/ShadowDistributedRouter/device-aliases.json
 !Plugin/ShadowDistributedRouter/device-aliases.json.example
+
+# Local forum preferences and shared post metadata
+/AppData/forum-v1/

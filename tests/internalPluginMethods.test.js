@@ -1,10 +1,11 @@
 'use strict';
 
 const test = require('node:test');
+test.after(() => require.cache[require.resolve('../Plugin')]?.exports.toolApprovalManager.shutdown());
 const assert = require('node:assert/strict');
 const bridge = require('../Plugin/VCPToolBridge/index.js');
 
-test('internal plugins keep backend discovery and stay out of model calls', async () => {
+test('internal plugins keep backend discovery and stay out of model calls', async t => {
     const ToolExecutor = require('../modules/vcpLoop/toolExecutor');
     const manager = Object.create(require('../Plugin'));
     const internal = {
@@ -39,7 +40,9 @@ test('internal plugins keep backend discovery and stay out of model calls', asyn
     assert.equal(timed.error, result.error);
     // A route can resolve to a different manifest than the original name.
     manager.distributedRouter = { prepareToolCall: () => ({ plugin: internal }) };
+    const begin = t.mock.method(require('../modules/toolCallRecordStore'), 'beginRecord', () => null);
     await assert.rejects(manager.processToolCall(normal.name, args, null, 'post', {
-        toolCallRecordHandle: {}
+        toolCallRecordManaged: true, toolCallRecordHandle: null
     }), /未开放模型调用/);
+    assert.equal(begin.mock.callCount(), 0);
 });

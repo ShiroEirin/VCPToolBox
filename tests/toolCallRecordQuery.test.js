@@ -131,6 +131,17 @@ test('ToolCallRecordQuery supports single id backward compatibility and multi-id
     assert.match(single.parsed.result.content[0].text, /^# 工具调用记录详情/m);
     assert.match(single.parsed.result.content[0].text, /文件内容A/);
 
+    const db = new Database(dbPath);
+    db.exec("UPDATE tool_call_records SET outcome_code='approval_timeout' WHERE id='tcr-1'");
+    db.close();
+    for (const key of ['outcomeCode', 'outcome_code']) {
+      const filtered = await runQueryPlugin({ [key]: 'approval_timeout', format: 'json' }, env);
+      assert.equal(filtered.parsed.result.total, 1);
+      assert.equal(filtered.parsed.result.records[0].outcomeCode, 'approval_timeout');
+      const details = await runQueryPlugin({ id: ['tcr-1', 'tcr-2'], detail: true, [key]: 'approval_timeout' }, env);
+      assert.deepEqual(details.parsed.result.records.map(r => r.id), ['tcr-1']);
+    }
+
     // 1b. 原有 recordId / record_id 别名兜底保持兼容（支持单条与多条）
     const aliasSingle = await runQueryPlugin({ recordId: 'tcr-1', detail: true }, env);
     assert.equal(aliasSingle.code, 0);
@@ -181,6 +192,17 @@ test('ToolCallRecordQuery supports single id backward compatibility and multi-id
     assert.equal(overLimit.code, 1);
     assert.equal(overLimit.parsed.status, 'error');
     assert.match(overLimit.parsed.error, /最多支持 20 个记录ID/);
+
+    // 7. callerSignature / caller / maid / valet 四种调用者署名别名均支持模糊筛选
+    for (const aliasKey of ['callerSignature', 'caller', 'maid', 'valet']) {
+      const matched = await runQueryPlugin({ [aliasKey]: 'Nova', format: 'json' }, env);
+      assert.equal(matched.code, 0);
+      assert.equal(matched.parsed.result.total, 3, `${aliasKey}=Nova should match 3 records`);
+
+      const unmatched = await runQueryPlugin({ [aliasKey]: 'NonExistentCaller', format: 'json' }, env);
+      assert.equal(unmatched.code, 0);
+      assert.equal(unmatched.parsed.result.total, 0, `${aliasKey}=NonExistentCaller should match 0 records`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

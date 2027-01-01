@@ -12,6 +12,9 @@ const PROVIDER_ID = /^[a-z][a-z0-9-]{0,39}$/;
 const SERVICE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,79}$/;
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const PREFIX = 'vmp/';
+// The only parenthesised suffix a model name may carry; the extension parses it.
+const VERBOSITY_SUFFIX = /-verbosity\((?:low|medium|high)\)/g;
+const REASONING_LEVEL = /^[a-z][a-z0-9_-]{0,31}$/;
 const CONTRACT_VERSION = 1;
 
 class ProviderError extends Error {
@@ -40,7 +43,8 @@ function parseModelId(value) {
         parts.length !== 3 ||
         parts[0] !== 'vmp' ||
         !PROVIDER_ID.test(parts[1]) ||
-        !MODEL_ID.test(parts[2])
+        parts[2].length > 128 ||
+        !MODEL_ID.test(parts[2].replace(VERBOSITY_SUFFIX, ''))
     ) {
         fail('INVALID_EXTENSION_MODEL', 'Invalid extension model ID.');
     }
@@ -50,6 +54,16 @@ function parseModelId(value) {
         modelId: parts[2],
         publicId: value
     });
+}
+
+// Reasoning levels are a public capability hint (e.g. for a manual picker),
+// not provider metadata. Only short lowercase tokens pass; anything else is
+// dropped rather than forwarded.
+function projectReasoningLevels(value) {
+    if (!Array.isArray(value)) return null;
+    const levels = [...new Set(value.filter(level =>
+        typeof level === 'string' && REASONING_LEVEL.test(level)))].slice(0, 16);
+    return levels.length ? Object.freeze(levels) : null;
 }
 
 function releaseUnusedResponse(response) {
@@ -273,17 +287,20 @@ function createProviderRegistry({
         const seen = new Set();
         const result = [];
         for (const entry of models) {
-            if (!entry || typeof entry.id !== 'string' || !MODEL_ID.test(entry.id)) {
+            if (!entry || typeof entry.id !== 'string' || entry.id.length > 128 ||
+                !MODEL_ID.test(entry.id.replace(VERBOSITY_SUFFIX, ''))) {
                 fail('INVALID_PROVIDER_MODEL', 'Invalid provider model entry.');
             }
             if (seen.has(entry.id)) continue;
             seen.add(entry.id);
 
             // Return a safe projection, never arbitrary provider metadata.
+            const reasoningLevels = projectReasoningLevels(entry.reasoningLevels);
             result.push(Object.freeze({
                 id: `${PREFIX}${providerId}/${entry.id}`,
                 object: 'model',
-                owned_by: `vmp-${providerId}`
+                owned_by: `vmp-${providerId}`,
+                ...(reasoningLevels ? { reasoning_levels: reasoningLevels } : {})
             }));
         }
         const projected = Object.freeze(result);
@@ -346,7 +363,8 @@ function createProviderRegistry({
         hostContext,
         ordinaryFetch,
         signal,
-        beforeGenerate
+        beforeGenerate,
+        onProgress
     } = {}) {
         if (typeof ordinaryFetch !== 'function') {
             throw new TypeError('The original host transport is required.');
@@ -388,7 +406,12 @@ function createProviderRegistry({
         const requestScope = Object.freeze(Object.create(null));
         const lifecycle = Object.freeze({
             scope: requestScope,
-            signal: lifetime.signal
+            signal: lifetime.signal,
+            // Optional host liveness hook: the adapter calls it when provider bytes arrive.
+            onProgress() {
+                if (typeof onProgress !== 'function' || lifetime.signal.aborted) return;
+                try { onProgress(); } catch { /* Liveness reporting must not fail the request. */ }
+            }
         });
 
         function releaseProviderRequest() {
@@ -454,7 +477,7 @@ function createProviderRegistry({
                 'tools', 'tool_choice', 'parallel_tool_calls',
                 'temperature', 'top_p', 'top_k', 'max_tokens',
                 'max_completion_tokens', 'reasoning_effort',
-                'response_format', 'stop'
+                'response_format', 'stop', 'verbosity'
             ];
 
             for (const key of protocolFields) {
@@ -565,5 +588,6 @@ module.exports = {
     CONTRACT_VERSION,
     ProviderError,
     parseModelId,
+    projectReasoningLevels,
     createProviderRegistry
 };

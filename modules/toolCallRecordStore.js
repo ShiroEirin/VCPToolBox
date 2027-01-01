@@ -3,6 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const chokidar = require('chokidar');
 const Database = require('better-sqlite3');
+const humanScope = require('./humanScope');
+function recordGuard() {
+  return humanScope.current()?.allow ? ' AND human_record_allowed(tool_name, call_content_json) = 1' : '';
+}
 const { isInternalToolCall } = require('./toolCallRecordInternalFilter');
 
 const PROJECT_ROOT = path.join(__dirname, '..');
@@ -132,6 +136,18 @@ function initDb() {
   if (db) return db;
 
   db = new Database(DB_PATH);
+  try {
+    configureDatabase(db);
+  } catch (error) {
+    db.close();
+    db = null;
+    throw error;
+  }
+  return db;
+}
+
+function configureDatabase(db) {
+  db.function('human_record_allowed', (name, raw) => humanScope.canReadRecord(name, raw) ? 1 : 0);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(`
@@ -164,19 +180,15 @@ function initDb() {
     CREATE INDEX IF NOT EXISTS idx_tool_call_records_status ON tool_call_records(status);
     CREATE INDEX IF NOT EXISTS idx_tool_call_records_success ON tool_call_records(success);
   `);
-  try {
-    db.transaction(() => {
-      if (!db.pragma('table_info(tool_call_records)').some(column => column.name === 'distributed_target_json')) {
-        db.exec('ALTER TABLE tool_call_records ADD COLUMN distributed_target_json TEXT');
-      }
-    }).immediate();
-  } catch (error) {
-    db.close();
-    db = null;
-    throw error;
-  }
-
-  return db;
+  db.transaction(() => {
+    if (!db.pragma('table_info(tool_call_records)').some(column => column.name === 'distributed_target_json')) {
+      db.exec('ALTER TABLE tool_call_records ADD COLUMN distributed_target_json TEXT');
+    }
+    if (!db.pragma('table_info(tool_call_records)').some(column => column.name === 'outcome_code')) {
+      db.exec('ALTER TABLE tool_call_records ADD COLUMN outcome_code TEXT');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tool_call_outcome ON tool_call_records(outcome_code, started_at_ms) WHERE outcome_code IS NOT NULL');
+  }).immediate();
 }
 
 function startWatcher() {
@@ -329,6 +341,18 @@ function detectCaller(args = {}) {
   return { callerSignature: null, callerType: null };
 }
 
+// 只隔离执行旁路的审计写入；查询、权限过滤和显式初始化仍向调用方报告异常。
+function bestEffortWrite(write) {
+  return (...params) => {
+    try {
+      return write(...params);
+    } catch (err) {
+      console.warn(`[ToolCallRecordStore] ${write.name} failed:`, err?.code || err?.name || 'unknown');
+      return null;
+    }
+  };
+}
+
 function beginRecord({ toolName, args, requestIp = null, sourceNode = null }) {
   if (!shouldRecord(toolName, args)) return null;
 
@@ -339,6 +363,13 @@ function beginRecord({ toolName, args, requestIp = null, sourceNode = null }) {
     tool_name: toolName,
     arguments: args || {}
   };
+
+  // river_context 是运行时注入载荷，不是可重放参数。扫描多模态前先投影。
+  if (args && Object.hasOwn(args, 'river_context')) {
+    const { river_context: river, ...recordedArgs } = args;
+    callContent.arguments = recordedArgs;
+    callContent.injected = { river_context: { omitted: true, count: Array.isArray(river) ? river.length : null } };
+  }
 
   const database = initDb();
   database.prepare(`
@@ -405,6 +436,7 @@ function finishRecord(recordHandle, { success, result = null, error = null }) {
         duration_ms = @durationMs,
         status = @status,
         success = @success,
+        outcome_code = @outcomeCode,
         return_content_json = @returnContentJson,
         error_text = @errorText,
         has_multimodal = CASE WHEN has_multimodal = 1 OR @hasMultimodal = 1 THEN 1 ELSE 0 END,
@@ -417,6 +449,7 @@ function finishRecord(recordHandle, { success, result = null, error = null }) {
     durationMs,
     status,
     success: success ? 1 : 0,
+    outcomeCode: recordHandle.outcomeCode || (success ? 'completed' : 'failed'),
     returnContentJson: safeJsonStringify(returnContent),
     errorText,
     hasMultimodal: hasReturnMultimodal ? 1 : 0
@@ -499,6 +532,14 @@ function normalizeQueryOptions(options = {}) {
 function buildWhere(options = {}) {
   const clauses = [];
   const params = {};
+  const scope = humanScope.current();
+  if (scope?.allow) {
+    const names = [...scope.names].map((name, i) => {
+      params['humanName' + i] = name;
+      return '@humanName' + i;
+    });
+    clauses.push(names.length ? '(tool_name IN (' + names.join(',') + ')' + recordGuard() + ')' : '0');
+  }
 
   if (options.id !== undefined && options.id !== null && options.id !== '') {
     const ids = normalizeIdList(options.id);
@@ -514,9 +555,30 @@ function buildWhere(options = {}) {
       clauses.push(`id IN (${placeholders.join(', ')})`);
     }
   }
-  if (options.toolName) {
+  if (Array.isArray(options.toolNames) && options.toolNames.length > 0) {
+    const cleanNames = [...new Set(options.toolNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean))];
+    if (cleanNames.length > 0) {
+      const placeholders = cleanNames.map((n, idx) => {
+        const key = `toolNameIn_${idx}`;
+        params[key] = n;
+        return `@${key}`;
+      });
+      clauses.push(`LOWER(tool_name) IN (${placeholders.join(', ')})`);
+    }
+  } else if (options.toolName) {
     clauses.push('tool_name LIKE @toolName');
     params.toolName = `%${String(options.toolName)}%`;
+  }
+  if (Array.isArray(options.excludeToolNames) && options.excludeToolNames.length > 0) {
+    const cleanEx = [...new Set(options.excludeToolNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean))];
+    if (cleanEx.length > 0) {
+      const placeholders = cleanEx.map((n, idx) => {
+        const key = `toolNameEx_${idx}`;
+        params[key] = n;
+        return `@${key}`;
+      });
+      clauses.push(`LOWER(tool_name) NOT IN (${placeholders.join(', ')})`);
+    }
   }
   if (options.callerSignature) {
     clauses.push('caller_signature LIKE @callerSignature');
@@ -525,6 +587,27 @@ function buildWhere(options = {}) {
   if (options.callerType) {
     clauses.push('caller_type = @callerType');
     params.callerType = String(options.callerType);
+  }
+  if (options.sourceNode !== undefined && options.sourceNode !== null && String(options.sourceNode).trim() !== '') {
+    const rawSource = String(options.sourceNode).trim();
+    if (rawSource === 'workflow' || rawSource === 'workflow:') {
+      clauses.push("(source_node = 'workflow' OR source_node LIKE 'workflow:%')");
+    } else if (rawSource.endsWith('*') || rawSource.endsWith('%')) {
+      clauses.push('source_node LIKE @sourceNodePrefix');
+      params.sourceNodePrefix = `${rawSource.slice(0, -1)}%`;
+    } else if (rawSource.startsWith('workflow:') && rawSource.split(':').length === 2) {
+      clauses.push('(source_node = @sourceNode OR source_node LIKE @sourceNodeSub)');
+      params.sourceNode = rawSource;
+      params.sourceNodeSub = `${rawSource}:%`;
+    } else {
+      clauses.push('source_node = @sourceNode');
+      params.sourceNode = rawSource;
+    }
+  }
+  const outcome = options.outcomeCode ?? options.outcome_code;
+  if (outcome) {
+    clauses.push('outcome_code = @outcomeCode');
+    params.outcomeCode = String(outcome);
   }
   if (options.status) {
     clauses.push('status = @status');
@@ -582,6 +665,7 @@ function rowToRecord(row, { detail = false } = {}) {
     finishedAt: row.finished_at,
     durationMs: row.duration_ms,
     status: row.status,
+    outcomeCode: row.outcome_code ?? null,
     success: row.success === 1,
     callContent: detail ? callContent : preview(callContent, maxChars),
     returnContent: detail ? returnContent : preview(returnContent, maxChars),
@@ -614,9 +698,37 @@ function queryRecords(options = {}) {
   };
 }
 
+// Read at most one extra character per column. Never parse partial JSON.
+function getCardById(id) {
+  initialize();
+  const n = Math.min(config.listPayloadPreviewChars, 8192);
+  const row = initDb().prepare(`
+    SELECT id, tool_name, status, outcome_code, success, duration_ms, started_at, finished_at,
+           substr(call_content_json, 1, @cap) AS args,
+           substr(return_content_json, 1, @cap) AS result,
+           substr(error_text, 1, @cap) AS error
+    FROM tool_call_records WHERE id = @id${recordGuard()}
+  `).get({ id: String(id), cap: n + 1 });
+  if (!row) return null;
+  let truncated = false;
+  function project(text, json = true) {
+    if (text == null) return null;
+    const chars = Array.from(text);
+    if (chars.length <= n) return json ? parseJsonField(text) : text;
+    truncated = true;
+    return chars.slice(0, n).join('') + '…';
+  }
+  return {
+    id: row.id, toolName: row.tool_name, status: row.status, outcomeCode: row.outcome_code ?? null, success: row.success === 1,
+    durationMs: row.duration_ms, startedAt: row.started_at, finishedAt: row.finished_at,
+    callContent: project(row.args), returnContent: project(row.result),
+    errorText: project(row.error, false), truncated
+  };
+}
+
 function getRecordById(id, { includeDistributedTarget = false } = {}) {
   initialize();
-  const row = initDb().prepare('SELECT * FROM tool_call_records WHERE id = ?').get(String(id || ''));
+  const row = initDb().prepare('SELECT * FROM tool_call_records WHERE id = ?' + recordGuard()).get(String(id || ''));
   if (!row) return null;
   const record = rowToRecord(row, { detail: true });
   if (includeDistributedTarget) {
@@ -641,7 +753,7 @@ function getRecordsByIds(rawIds) {
     const chunk = ids.slice(i, i + CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
     const rows = database
-      .prepare(`SELECT * FROM tool_call_records WHERE id IN (${placeholders})`)
+      .prepare(`SELECT * FROM tool_call_records WHERE id IN (${placeholders})${recordGuard()}`)
       .all(...chunk);
     for (const row of rows) {
       byId.set(row.id, rowToRecord(row, { detail: true }));
@@ -680,10 +792,11 @@ module.exports = {
   getConfig,
   saveConfig,
   getStatus,
-  beginRecord,
+  beginRecord: bestEffortWrite(beginRecord),
   recordDistributedTarget,
-  finishRecord,
+  finishRecord: bestEffortWrite(finishRecord),
   queryRecords,
+  getCardById,
   getRecordById,
   getRecordsByIds,
   normalizeIdList,
